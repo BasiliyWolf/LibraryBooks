@@ -2,7 +2,8 @@ param([Parameter(Mandatory)][string]$ExePath,[switch]$Scm)
 $ErrorActionPreference = 'Stop'
 if ($Scm -and $env:GITHUB_ACTIONS -ne 'true') { throw 'SCM smoke test is restricted to the disposable GitHub Actions runner.' }
 $exe = (Resolve-Path -LiteralPath $ExePath).Path
-$root = Join-Path ([IO.Path]::GetTempPath()) ("LibraryBooks-smoke-" + [guid]::NewGuid().ToString('N'))
+$baseDirectory = if ($Scm) { $env:ProgramData } else { [IO.Path]::GetTempPath() }
+$root = Join-Path $baseDirectory ("LibraryBooks smoke " + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
 $process = $null
 $registered = $false
@@ -19,11 +20,16 @@ try {
     [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
     if ($Scm) {
         if (Get-Service PersonalBookLibrary -ErrorAction SilentlyContinue) { throw 'Test service already exists' }
-        $command = '"' + $exe + '" --service --config "' + $configPath + '"'
-        & sc.exe create PersonalBookLibrary binPath= $command start= demand
-        if ($LASTEXITCODE -ne 0) { throw 'SCM registration failed' }
+        # Test the shipped installer in Windows PowerShell 5.1, not a separate sc.exe command in pwsh.
         $registered = $true
-        Start-Service PersonalBookLibrary
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\Install-Service.ps1" -ExePath $exe -DataPath $root
+        if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell service installation failed' }
+        $installed = Get-CimInstance Win32_Service -Filter "Name='PersonalBookLibrary'"
+        $installedExe = Join-Path $env:ProgramFiles 'PersonalBookLibrary\library-service.exe'
+        $expected = '"' + $installedExe + '" --service --config "' + $configPath + '"'
+        if ($installed.PathName -ne $expected -or $installed.StartName -ne 'NT AUTHORITY\LocalService' -or $installed.StartMode -ne 'Auto') {
+            throw 'SCM executable path, service account or startup mode mismatch'
+        }
         if ((Get-Service PersonalBookLibrary).Status -ne 'Running') { throw 'SCM service is not running' }
     } else {
         $process = Start-Process -FilePath $exe -ArgumentList @('--config', ('"' + $configPath + '"')) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
@@ -105,6 +111,23 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if ($invalidJob.status -ne 'failed' -or !$invalidJob.error) { throw 'Invalid import source was not reported' }
+    $compact = @(Invoke-RestMethod "$base/books?q=Smoke&letter=S&sort=title&compact=true&limit=1" -Headers $headers)
+    if ($compact.Count -ne 1 -or $compact[0].metadata.title -ne 'Smoke EPUB') { throw 'Compact alphabet catalog failed' }
+    $filtered = @(Invoke-RestMethod "$base/books?format=fb2&compact=true" -Headers $headers)
+    if ($filtered.Count -ne 1 -or $filtered[0].id -ne $id) { throw 'Format filter failed' }
+    $reading = @(Invoke-RestMethod "$base/books?reading=true&compact=true" -Headers $headers)
+    if ($reading.Count -ne 1 -or $reading[0].id -ne $id) { throw 'Reading list failed' }
+    $null = Invoke-RestMethod "$base/books/$id/reading" -Method Put -Headers $headers -ContentType 'application/json' -Body '{"status":"finished"}'
+    $reading = @(Invoke-RestMethod "$base/books?reading=true" -Headers $headers)
+    if ($reading.Count -ne 0) { throw 'Finished book remains in reading list' }
+    $renamed = Join-Path $root 'disguised.fb2'
+    Copy-Item -LiteralPath $epub -Destination $renamed
+    $result = Invoke-RestMethod "$base/import" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{path=$renamed} | ConvertTo-Json)
+    if ($result.duplicates -ne 1 -or $result.failed -ne 0) { throw 'Disguised EPUB detection failed' }
+    $broken = Join-Path $root 'broken.fb2'
+    [IO.File]::WriteAllText($broken, '<FictionBook><description><title-info><book-title>Recovered smoke</book-title></title-info></description><body><section><p>Broken &shy; text <emphasis>here</p>', [Text.UTF8Encoding]::new($false))
+    $result = Invoke-RestMethod "$base/import" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{path=$broken} | ConvertTo-Json)
+    if ($result.imported -ne 1 -or $result.recovered -ne 1 -or $result.failed -ne 0) { throw "FB2 recovery failed: $($result | ConvertTo-Json -Compress)" }
     Write-Host 'API smoke test passed.'
 } catch {
     foreach ($log in @('stdout.log','stderr.log')) {
@@ -114,8 +137,7 @@ try {
     throw
 } finally {
     if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force; $process.WaitForExit() }
-    if ($registered) {
-        Stop-Service PersonalBookLibrary -ErrorAction SilentlyContinue
-        & sc.exe delete PersonalBookLibrary
+    if ($registered -and (Get-Service PersonalBookLibrary -ErrorAction SilentlyContinue)) {
+        & "$PSScriptRoot\Remove-Service.ps1"
     }
 }

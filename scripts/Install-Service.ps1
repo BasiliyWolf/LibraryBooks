@@ -15,7 +15,21 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not secure data directory' }
 $config = Join-Path $DataPath 'config.json'
 if (!(Test-Path -LiteralPath $config)) { & "$PSScriptRoot\New-Config.ps1" -ConfigPath $config -LibraryPath (Join-Path $DataPath 'library') -DatabasePath (Join-Path $DataPath 'library.sqlite') }
 $command = '"'+$exe+'" --service --config "'+$config+'"'
-& sc.exe create PersonalBookLibrary binPath= $command start= auto obj= 'NT AUTHORITY\LocalService' DisplayName= 'Personal Book Library'
-if ($LASTEXITCODE -ne 0) { throw 'Service registration failed' }
+# CIM passes the command line as a string instead of re-quoting native arguments.
+# This works in both Windows PowerShell 5.1 and PowerShell 7.
+$registration = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
+    Name = 'PersonalBookLibrary'
+    DisplayName = 'Personal Book Library'
+    PathName = $command
+    ServiceType = [byte]16
+    ErrorControl = [byte]1
+    StartMode = 'Automatic'
+    DesktopInteract = $false
+    StartName = 'NT AUTHORITY\LocalService'
+    StartPassword = ''
+}
+if ($registration.ReturnValue -ne 0) {
+    throw "Service registration failed (Win32_Service.Create return code: $($registration.ReturnValue))"
+}
 Start-Service PersonalBookLibrary
 Get-Service PersonalBookLibrary

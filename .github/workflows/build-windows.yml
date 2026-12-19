@@ -83,7 +83,7 @@ jobs:
         shell: pwsh
         run: ./scripts/Test-Service.ps1 -ExePath "target/$env:RUST_TARGET/release/library-service.exe"
 
-      - name: Smoke test Windows SCM service
+      - name: Smoke test shipped Windows PowerShell 5.1 installer and SCM service
         shell: pwsh
         run: ./scripts/Test-Service.ps1 -Scm -ExePath "target/$env:RUST_TARGET/release/library-service.exe"
 

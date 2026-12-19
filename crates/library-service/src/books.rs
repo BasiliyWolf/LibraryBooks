@@ -4,10 +4,11 @@ use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use std::{io::{Cursor, Read}, path::Path};
 use zip::ZipArchive;
+#[path="fb2_repair.rs"] mod repair;
 
-pub const MAX_BOOK: u64 = 32 * 1024 * 1024;
+pub const MAX_BOOK: u64 = 64 * 1024 * 1024;
 pub const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
-pub const MAX_TEXT: usize = 4_000_000;
+pub const MAX_TEXT: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Metadata {
@@ -25,7 +26,7 @@ pub struct Metadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chapter { pub title: String, pub offset: usize }
 pub struct Illustration { pub offset: usize, pub alt: String, pub mime: String, pub bytes: Vec<u8> }
-pub struct Parsed { pub meta: Metadata, pub text: String, pub cover: Option<(String, Vec<u8>)>, pub chapters: Vec<Chapter>, pub illustrations: Vec<Illustration> }
+pub struct Parsed { pub meta: Metadata, pub text: String, pub cover: Option<(String, Vec<u8>)>, pub chapters: Vec<Chapter>, pub illustrations: Vec<Illustration>, pub recovered:bool }
 const MAX_ILLUSTRATION:usize=4*1024*1024;
 const MAX_ILLUSTRATIONS:usize=24*1024*1024;
 fn push_illustration(images:&mut Vec<Illustration>,offset:usize,alt:&str,bytes:Vec<u8>){
@@ -44,9 +45,10 @@ fn xml_string(bytes: &[u8]) -> String {
         return enc.decode(&bytes[offset..]).0.into_owned();
     }
     // XML encodings declared in the ASCII-compatible prolog take precedence.
-    if bytes.starts_with(b"<?xml") {
-        if let Some(end) = bytes.windows(2).take(512).position(|w| w == b"?>") {
-            let declaration = String::from_utf8_lossy(&bytes[..end]);
+    let start=bytes.iter().position(|b|!b.is_ascii_whitespace()).unwrap_or(0);
+    if bytes[start..].starts_with(b"<?xml") {
+        if let Some(end) = bytes[start..].windows(2).take(512).position(|w| w == b"?>") {
+            let declaration = String::from_utf8_lossy(&bytes[start..start+end]);
             if let Some((_, rest)) = declaration.split_once("encoding") {
                 if let Some((_, value)) = rest.split_once('=') {
                     let value = value.trim_start();
@@ -73,26 +75,34 @@ fn cover(bytes: Vec<u8>) -> Option<(String, Vec<u8>)> {
     if bytes.len() > 8 * 1024 * 1024 { return None; }
     Some((image_type(&bytes)?.into(), bytes))
 }
+pub fn thumbnail(bytes:&[u8])->Result<Vec<u8>>{
+    let mut reader=image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits=image::Limits::default();limits.max_image_width=Some(4096);limits.max_image_height=Some(4096);limits.max_alloc=Some(64*1024*1024);reader.limits(limits);
+    let img=reader.decode()?.thumbnail(192,288).to_rgb8();
+    let mut out=Vec::new();image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out,78).encode_image(&img)?;Ok(out)
+}
 fn is_paragraph(n: Node<'_, '_>) -> bool {
     n.is_element() && matches!(n.tag_name().name(), "p" | "subtitle" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "v" | "blockquote" | "pre")
 }
-fn paragraphs<'a,'i>(root: Node<'a,'i>, out: &mut String, chapters: &mut Vec<Chapter>, mut image:impl FnMut(Node<'a,'i>,usize)) {
+fn paragraphs<'a,'i>(root: Node<'a,'i>, out: &mut String, chapters: &mut Vec<Chapter>, mut image:impl FnMut(Node<'a,'i>,usize)) -> Result<()> {
     for p in root.descendants().filter(|n| is_paragraph(*n) || n.is_element() && matches!(n.tag_name().name(),"img"|"image")) {
         if matches!(p.tag_name().name(),"img"|"image"){image(p,out.len());continue;}
         // A list item or quotation can itself contain paragraphs; do not duplicate nested text.
         if p.descendants().skip(1).any(is_paragraph) { continue; }
         let raw: String = p.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
         let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if out.len() + text.len() + 2 > MAX_TEXT { break; }
+        ensure!(out.len() + text.len() + 2 <= MAX_TEXT,"Extracted book text exceeds size limit");
         if text.is_empty() { continue; }
         let heading = matches!(p.tag_name().name(), "h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"subtitle") || p.parent().is_some_and(|n|n.is_element()&&n.tag_name().name()=="title");
         if heading && chapters.len()<2000 { chapters.push(Chapter{title:text.chars().take(180).collect(),offset:out.len()}); }
         out.push_str(&text); out.push_str("\n\n");
     }
+    Ok(())
 }
 fn fb2(bytes: &[u8]) -> Result<Parsed> {
     let xml = xml_string(bytes);
-    let doc = Document::parse(&xml)?;
+    let repaired;let recovered;
+    let doc=match Document::parse(&xml){Ok(doc)=>{recovered=false;doc},Err(original)=>{repaired=repair::recover(&xml).with_context(||format!("Invalid FB2: {original}"))?;recovered=true;Document::parse(&repaired).with_context(||format!("FB2 recovery failed; original error: {original}"))?}};
     let root = doc.root_element();
     ensure!(root.tag_name().name() == "FictionBook", "Not FB2");
     let info = tag(root, "description").and_then(|n| tag(n, "title-info")).context("FB2 has no title-info")?;
@@ -118,9 +128,10 @@ fn fb2(bytes: &[u8]) -> Result<Parsed> {
                 let encoded:String=binary.descendants().filter(|n|n.is_text()).filter_map(|n|n.text()).flat_map(str::chars).filter(|c|!c.is_whitespace()).take(limit+1).collect();
                 if encoded.len()<=limit {if let Ok(bytes)=STANDARD.decode(encoded){push_illustration(&mut illustrations,offset,node.attribute("alt").unwrap_or(""),bytes);}}
             }
-        });
+        })?;
     }
-    Ok(Parsed { meta, text, cover: image, chapters, illustrations })
+    ensure!(!text.trim().is_empty()||!illustrations.is_empty(),"FB2 has no readable content");
+    Ok(Parsed { meta, text, cover: image, chapters, illustrations, recovered })
 }
 fn read_zip(zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Vec<u8>> {
     read_zip_limit(zip,name,MAX_BOOK)
@@ -185,7 +196,7 @@ fn epub(bytes: &[u8]) -> Result<Parsed> {
         let id = item.attribute("idref");
         if let Some(path) = manifest.children().find(|n| n.is_element() && n.attribute("id")==id).and_then(|n| n.attribute("href")).and_then(|h| resolve(opf,h)) {
             let data = read_zip(&mut zip,&path)?;
-            expanded += data.len(); if expanded > MAX_ARCHIVE as usize { break; }
+            expanded += data.len(); ensure!(expanded <= MAX_ARCHIVE as usize,"EPUB expanded text exceeds size limit");
             let chapter = xhtml_string(&data);
             let doc = Document::parse(&chapter).with_context(||format!("Invalid EPUB chapter: {path}"))?;
             let body = doc.descendants().find(|n|n.is_element() && n.tag_name().name()=="body").unwrap_or_else(||doc.root_element());
@@ -195,23 +206,32 @@ fn epub(bytes: &[u8]) -> Result<Parsed> {
                 if let Some(image_path)=node.attribute("src").and_then(|src|resolve(&path,src)){
                     if let Ok(bytes)=read_zip_limit(&mut zip,&image_path,MAX_ILLUSTRATION as u64){push_illustration(&mut illustrations,offset,node.attribute("alt").unwrap_or(""),bytes);}
                 }
-            });
+            })?;
             if text.len()>start && chapters.len()==before && chapters.len()<2000 { chapters.push(Chapter{title:format!("Раздел {}",before+1),offset:start}); }
         }
     }
     ensure!(!text.trim().is_empty()||!illustrations.is_empty(), "EPUB has no readable content");
-    Ok(Parsed { meta, text, cover: image, chapters, illustrations })
+    Ok(Parsed { meta, text, cover: image, chapters, illustrations, recovered:false })
 }
 pub fn parse(ext: &str, bytes: &[u8]) -> Result<Parsed> {
     ensure!(bytes.len() as u64 <= MAX_BOOK, "Book exceeds size limit");
     match ext { "fb2" => fb2(bytes), "epub" => epub(bytes), _ => bail!("Unsupported format") }
 }
 pub fn extension(path: &Path) -> String { path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase() }
+pub fn detect_format(path:&Path)->Result<String>{
+    let ext=extension(path);if ext!="fb2"{return Ok(ext);}
+    let mut file=std::fs::File::open(path)?;let mut magic=[0u8;4];let n=file.read(&mut magic)?;
+    if n==4&&matches!(&magic,b"PK\x03\x04"|b"PK\x05\x06"|b"PK\x07\x08") {
+        use std::io::Seek;file.rewind()?;let mut zip=ZipArchive::new(file)?;
+        let is_epub=zip.by_name("META-INF/container.xml").is_ok();return Ok(if is_epub{"epub".into()}else{"zip".into()});
+    }
+    Ok(ext)
+}
 pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new(); std::fs::File::open(path)?.take(limit+1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "File too large"); Ok(data)
 }
-pub fn archive_files(path: &Path, mut should_continue:impl FnMut()->bool, mut visit:impl FnMut(&Path,&[u8])) -> Result<()> {
+pub fn archive_files(path: &Path, mut should_continue:impl FnMut()->bool, mut visit:impl FnMut(&Path,Result<Vec<u8>>)) -> Result<()> {
     let data = std::fs::File::open(path)?;
     ensure!(data.metadata()?.len() <= MAX_ARCHIVE,"ZIP file too large");
     let mut zip = ZipArchive::new(data)?;
@@ -219,14 +239,16 @@ pub fn archive_files(path: &Path, mut should_continue:impl FnMut()->bool, mut vi
     let mut total = 0u64;
     for i in 0..zip.len() {
         if !should_continue(){break;}
-        let mut file = zip.by_index(i)?;
+        let mut file = match zip.by_index(i){Ok(f)=>f,Err(e)=>{let name=std::path::PathBuf::from(format!("entry-{i}"));let error=if e.to_string().to_lowercase().contains("password"){anyhow::anyhow!("ZIP encrypted: extract with the archive password, then import the books")}else{e.into()};visit(&name,Err(error));continue;}};
         let Some(name) = file.enclosed_name() else { continue; };
         if !file.is_file() || !matches!(extension(&name).as_str(),"fb2"|"epub") { continue; }
-        ensure!(file.size() <= MAX_BOOK && total.saturating_add(file.size()) <= MAX_ARCHIVE,"ZIP extraction limit");
-        let mut bytes = Vec::new(); file.by_ref().take(MAX_BOOK+1).read_to_end(&mut bytes)?;
+        if file.size()>MAX_BOOK{visit(&name,Err(anyhow::anyhow!("Book exceeds 64 MiB limit")));continue;}
+        ensure!(total.saturating_add(file.size()) <= MAX_ARCHIVE,"ZIP extraction limit");
+        let mut bytes = Vec::new();
+        if let Err(e)=file.by_ref().take(MAX_BOOK+1).read_to_end(&mut bytes){total=total.saturating_add(bytes.len() as u64);visit(&name,Err(e.into()));continue;}
         total += bytes.len() as u64;
         ensure!(bytes.len() as u64 <= MAX_BOOK && total <= MAX_ARCHIVE,"ZIP extraction limit");
-        visit(&name,&bytes);
+        visit(&name,Ok(bytes));
     }
     Ok(())
 }
@@ -234,6 +256,14 @@ pub fn archive_files(path: &Path, mut should_continue:impl FnMut()->bool, mut vi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn miniature_jpeg() -> Result<()> {
+        let img=image::RgbImage::from_pixel(400,600,image::Rgb([80,100,120]));
+        let mut jpg=Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpg).encode_image(&img)?;
+        let thumb=thumbnail(&jpg)?;
+        let decoded=image::load_from_memory(&thumb)?;
+        assert_eq!((decoded.width(),decoded.height()),(192,288));Ok(())
+    }
     #[test] fn fb2_metadata() -> Result<()> {
         let p = parse("fb2", br#"<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><author><first-name>Jane</first-name><last-name>Doe</last-name></author><book-title>Test</book-title><genre>sf</genre></title-info></description><body><section><p>Hello world</p></section></body></FictionBook>"#)?;
         assert_eq!(p.meta.title,"Test"); assert_eq!(p.meta.author,"Jane Doe"); assert!(p.text.contains("Hello world")); Ok(())

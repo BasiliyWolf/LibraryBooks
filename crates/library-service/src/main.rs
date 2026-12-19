@@ -66,7 +66,22 @@ mod windows {
             let path = config_path()?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
-                let server = api::prepare(path).await?;
+                let prepare = api::prepare(path);
+                tokio::pin!(prepare);
+                let mut ticker = tokio::time::interval(Duration::from_secs(5));
+                let mut checkpoint = 0;
+                let server = loop {
+                    tokio::select! {
+                        result = &mut prepare => break result?,
+                        _ = ticker.tick() => {
+                            checkpoint += 1;
+                            let mut pending = status(ServiceState::StartPending, ServiceControlAccept::empty(), 0);
+                            pending.checkpoint = checkpoint;
+                            pending.wait_hint = Duration::from_secs(120);
+                            handle.set_service_status(pending)?;
+                        }
+                    }
+                };
                 handle.set_service_status(status(ServiceState::Running,
                     ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, 0))?;
                 server.run(async move { let _ = stop_rx.wait_for(|v| *v).await; }).await

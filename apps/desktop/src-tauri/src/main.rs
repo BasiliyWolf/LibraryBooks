@@ -23,7 +23,8 @@ async fn api(method:String,path:String,body:Option<Value>)->Result<Value,ApiErro
     if !addr.ip().is_loopback(){return Err(fail("Only local service allowed"));}
     let method=reqwest::Method::from_bytes(method.as_bytes()).map_err(fail)?;
     if !matches!(method.as_str(),"GET"|"POST"|"PUT"){return Err(fail("Method not allowed"));}
-    let client=reqwest::Client::builder().timeout(Duration::from_secs(300)).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(fail)?;
+    static CLIENT:std::sync::OnceLock<reqwest::Client>=std::sync::OnceLock::new();
+    let client=if let Some(client)=CLIENT.get(){client.clone()}else{let client=reqwest::Client::builder().timeout(Duration::from_secs(300)).no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(fail)?;let _=CLIENT.set(client.clone());client};
     let mut request=client.request(method,format!("http://{addr}{path}")).bearer_auth(c.token);
     if let Some(body)=body{request=request.json(&body);}
     let response=request.send().await.map_err(fail)?;
@@ -32,17 +33,19 @@ async fn api(method:String,path:String,body:Option<Value>)->Result<Value,ApiErro
         let data:Value=response.json().await.unwrap_or(Value::Null);
         return Err(ApiError{status:status.as_u16(),error:data["error"].as_str().unwrap_or("Service request failed").into()});
     }
-    if path.ends_with("/cover") || path.contains("/illustrations/"){
+    if path.ends_with("/cover") || path.ends_with("/thumbnail") || path.contains("/illustrations/") || path.contains("/cover-candidate/"){
         let mime=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("image/png").to_owned();
         let bytes=response.bytes().await.map_err(fail)?;
         return Ok(Value::String(format!("data:{mime};base64,{}",STANDARD.encode(bytes))));
     }
     response.json().await.map_err(fail)
 }
+#[tauri::command]
+fn reader_fullscreen(window:tauri::Window,enabled:bool)->Result<(),ApiError>{window.set_fullscreen(enabled).map_err(fail)}
 fn main(){
     let result=tauri::Builder::default()
       .plugin(tauri_plugin_dialog::init())
-      .invoke_handler(tauri::generate_handler![api])
+      .invoke_handler(tauri::generate_handler![api,reader_fullscreen])
       .setup(|app|{
           let show=MenuItem::with_id(app,"show","Открыть библиотеку",true,None::<&str>)?;
           let exit=MenuItem::with_id(app,"exit","Закрыть интерфейс",true,None::<&str>)?;

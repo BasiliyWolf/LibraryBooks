@@ -18,6 +18,8 @@ hex = "0.4"
 base64 = "0.22"
 encoding_rs = "0.8"
 subtle = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+reqwest.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

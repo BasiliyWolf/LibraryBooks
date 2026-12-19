@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
-struct App(Arc<Config>, Arc<Imports>);
+struct App(Arc<Config>, Arc<Imports>, Arc<tokio::sync::Semaphore>);
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
 type Result<T> = std::result::Result<T, ApiError>;
@@ -33,14 +33,35 @@ fn db(cfg: &Config) -> anyhow::Result<Connection> {
     Ok(c)
 }
 fn init(cfg: &Config) -> anyhow::Result<()> {
-    db(cfg)?.execute_batch("PRAGMA journal_mode=WAL;
+    let c=db(cfg)?;
+    c.execute_batch("PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS books(id TEXT PRIMARY KEY, format TEXT NOT NULL, path TEXT NOT NULL,
         metadata TEXT NOT NULL, search TEXT NOT NULL, text TEXT NOT NULL, cover_type TEXT, cover BLOB, imported_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS progress(book_id TEXT PRIMARY KEY REFERENCES books(id), page INTEGER NOT NULL,
         revision INTEGER NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS book_chapters(book_id TEXT PRIMARY KEY REFERENCES books(id), chapters TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS book_illustrations(book_id TEXT NOT NULL REFERENCES books(id), image_index INTEGER NOT NULL, byte_offset INTEGER NOT NULL, alt TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(book_id,image_index));")?; Ok(())
+        CREATE TABLE IF NOT EXISTS book_illustrations(book_id TEXT NOT NULL REFERENCES books(id), image_index INTEGER NOT NULL, byte_offset INTEGER NOT NULL, alt TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(book_id,image_index));
+        CREATE TABLE IF NOT EXISTS catalog(book_id TEXT PRIMARY KEY REFERENCES books(id), format TEXT NOT NULL, summary TEXT NOT NULL, search TEXT NOT NULL, title_key TEXT NOT NULL, initial TEXT NOT NULL, has_cover INTEGER NOT NULL, imported_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS catalog_title ON catalog(title_key,book_id);
+        CREATE INDEX IF NOT EXISTS catalog_initial_title ON catalog(initial,title_key,book_id);
+        CREATE INDEX IF NOT EXISTS catalog_recent ON catalog(imported_at DESC,book_id);
+        CREATE TABLE IF NOT EXISTS reading_state(book_id TEXT PRIMARY KEY REFERENCES books(id), status TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS reading_state_status ON reading_state(status,updated_at DESC);
+        CREATE TABLE IF NOT EXISTS thumbnails(book_id TEXT PRIMARY KEY REFERENCES books(id), data BLOB);
+        CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(book_id UNINDEXED, search, tokenize='trigram');")?;
+    // Only catalog metadata is migrated, never the book text or saved page positions.
+    let mut last=String::new();
+    loop {
+        let batch={let mut stmt=c.prepare("SELECT b.id,b.format,b.metadata,b.cover IS NOT NULL,b.imported_at FROM books b LEFT JOIN catalog k ON k.book_id=b.id WHERE b.id>?1 AND k.book_id IS NULL ORDER BY b.id LIMIT 128")?;
+            let rows=stmt.query_map([&last],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
+        if batch.is_empty(){break;}
+        let tx=c.unchecked_transaction()?;
+        for (id,format,raw,cover,imported) in batch {let m:Metadata=serde_json::from_str(&raw)?;write_catalog(&tx,&id,&format,&m,cover,&imported)?;last=id;}
+        tx.commit()?;
+    }
+    c.execute("INSERT OR IGNORE INTO reading_state(book_id,status,updated_at) SELECT book_id,'reading',updated_at FROM progress WHERE revision>0",[])?;
+    Ok(())
 }
 async fn task<T: Send+'static, F: FnOnce(&Config,Connection)->Result<T>+Send+'static>(app: App, f:F)->Result<T> {
     tokio::task::spawn_blocking(move || { let c=db(&app.0)?; f(&app.0,c) }).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?
@@ -70,10 +91,9 @@ impl Server {
     }
 }
 pub async fn prepare(path:PathBuf)->anyhow::Result<Server> {
-    let cfg=Config::load(&path)?;
-    init(&cfg)?;
+    let cfg=tokio::task::spawn_blocking(move || -> anyhow::Result<Config> { let cfg=Config::load(&path)?; init(&cfg)?; Ok(cfg) }).await??;
     let listener=TcpListener::bind(cfg.listen).await?;
-    let app=App(Arc::new(cfg), Arc::new(Imports::default()));
+    let app=App(Arc::new(cfg), Arc::new(Imports::default()),Arc::new(tokio::sync::Semaphore::new(1)));
     let router=Router::new()
         .route("/api/v1/health",get(||async {Json(json!({"status":"ok","version":env!("CARGO_PKG_VERSION")}))}))
         .route("/api/v1/books",get(list))
@@ -84,6 +104,11 @@ pub async fn prepare(path:PathBuf)->anyhow::Result<Server> {
         .route("/api/v1/settings",get(settings).put(save_settings))
         .route("/api/v1/books/{id}",get(detail).put(update))
         .route("/api/v1/books/{id}/cover",get(get_cover))
+        .route("/api/v1/books/{id}/thumbnail",get(thumbnail))
+        .route("/api/v1/books/{id}/cover-search",post(cover_search))
+        .route("/api/v1/books/{id}/cover-candidate/{cover_id}",get(cover_candidate))
+        .route("/api/v1/books/{id}/cover-select",axum::routing::put(cover_select))
+        .route("/api/v1/books/{id}/reading",axum::routing::put(set_reading))
         .route("/api/v1/books/{id}/page",get(page))
         .route("/api/v1/books/{id}/chapters",get(chapters))
         .route("/api/v1/books/{id}/illustrations/{index}",get(illustration))
@@ -98,7 +123,7 @@ fn root(cfg:&Config,c:&Connection)->Result<PathBuf> {
     Ok(p.map(PathBuf::from).unwrap_or_else(||cfg.library.clone()))
 }
 async fn settings(State(app):State<App>)->Result<Json<Value>> {
-    task(app,|cfg,c|Ok(Json(json!({"library":root(cfg,&c)?,"listen":cfg.listen,"ai_available":false,"online_covers_available":false})))).await
+    task(app,|cfg,c|Ok(Json(json!({"library":root(cfg,&c)?,"listen":cfg.listen,"ai_available":false,"online_covers_available":true})))).await
 }
 #[derive(Deserialize)] struct Settings { library:PathBuf }
 async fn save_settings(State(app):State<App>,Json(s):Json<Settings>)->Result<Json<Value>> {
@@ -114,21 +139,29 @@ async fn save_settings(State(app):State<App>,Json(s):Json<Settings>)->Result<Jso
         tx.commit()?; Ok(Json(json!({"library":s.library})))
     }).await
 }
-#[derive(Serialize)] struct Book { id:String, format:String, metadata:Metadata, has_cover:bool, page:u64, revision:u64 }
+#[derive(Serialize)] struct Book { id:String, format:String, metadata:Metadata, has_cover:bool, page:u64, revision:u64, reading_status:String }
 fn row_book(r:&rusqlite::Row<'_>)->rusqlite::Result<Book>{
     let raw:String=r.get(2)?;
     let metadata=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(2,rusqlite::types::Type::Text,Box::new(e)))?;
-    Ok(Book{id:r.get(0)?,format:r.get(1)?,metadata,has_cover:r.get(3)?,page:r.get(4)?,revision:r.get(5)?})
+    Ok(Book{id:r.get(0)?,format:r.get(1)?,metadata,has_cover:r.get(3)?,page:r.get(4)?,revision:r.get(5)?,reading_status:r.get(6)?})
 }
-const SELECT:&str="SELECT b.id,b.format,b.metadata,b.cover IS NOT NULL,COALESCE(p.page,0),COALESCE(p.revision,0) FROM books b LEFT JOIN progress p ON b.id=p.book_id";
-#[derive(Deserialize)] struct Search { q:Option<String>,limit:Option<u32>,offset:Option<u32> }
+const SELECT:&str="SELECT b.id,b.format,b.metadata,b.cover IS NOT NULL,COALESCE(p.page,0),COALESCE(p.revision,0),COALESCE(r.status,'unread') FROM books b LEFT JOIN progress p ON b.id=p.book_id LEFT JOIN reading_state r ON r.book_id=b.id";
+#[derive(Deserialize)] struct Search { q:Option<String>,limit:Option<u32>,offset:Option<u32>,letter:Option<String>,sort:Option<String>,reading:Option<bool>,compact:Option<bool>,format:Option<String> }
 async fn list(State(app):State<App>,Query(q):Query<Search>)->Result<Json<Vec<Book>>> {
     task(app,move |_,c|{
-        let term=q.q.unwrap_or_default().to_lowercase();
-        let sql=format!("{SELECT} WHERE instr(b.search,?1)>0 OR ?1='' ORDER BY b.imported_at DESC,b.id LIMIT ?2 OFFSET ?3");
+        let term=q.q.unwrap_or_default().to_lowercase();let fts=term.chars().count()>=3;
+        let letter=q.letter.unwrap_or_default().to_uppercase();let format=q.format.unwrap_or_default().to_lowercase();if !matches!(format.as_str(),""|"fb2"|"epub"){return Err(invalid("Invalid book format"));}
+        let field=if q.compact.unwrap_or(false){"k.summary"}else{"b.metadata"};
+        let join=if q.compact.unwrap_or(false){""}else{" JOIN books b ON b.id=k.book_id"};
+        let order=if q.reading.unwrap_or(false){"r.updated_at DESC,k.book_id"}else if q.sort.as_deref()==Some("title")||!letter.is_empty(){"k.title_key,k.book_id"}else{"k.imported_at DESC,k.book_id"};
+        let reading=if q.reading.unwrap_or(false){" AND r.status='reading'"}else{""};
+        let letter_filter=if letter.is_empty(){""}else{" AND k.initial=?4"};
+        let term_filter=if term.is_empty(){"1=1"}else if fts{"k.rowid IN (SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ?1)"}else{"instr(k.search,?1)>0"};
+        let term=if fts{format!("\"{}\"",term.replace('"',"\"\""))}else{term};
+        let sql=format!("SELECT k.book_id,k.format,{field},k.has_cover,COALESCE(p.page,0),COALESCE(p.revision,0),COALESCE(r.status,'unread') FROM catalog k{join} LEFT JOIN progress p ON p.book_id=k.book_id LEFT JOIN reading_state r ON r.book_id=k.book_id WHERE {term_filter}{reading}{letter_filter} AND (?5='' OR k.format=?5) ORDER BY {order} LIMIT ?2 OFFSET ?3");
         let mut st=c.prepare(&sql)?;
-        let rows=st.query_map(params![term,q.limit.unwrap_or(100).clamp(1,200),q.offset.unwrap_or(0)],row_book)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let limit=q.limit.unwrap_or(100).clamp(1,200);let offset=q.offset.unwrap_or(0);
+        let rows=st.query_map(params![term,limit,offset,letter,format],row_book)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Json(rows))
     }).await
 }
@@ -138,23 +171,40 @@ async fn detail(State(app):State<App>,Path(id):Path<String>)->Result<Json<Book>>
 fn search_index(m:&Metadata)->String {
     format!("{} {} {} {} {} {} {} {}",m.title,m.author,m.series,m.tags.join(" "),m.comments,m.description,m.genre,m.year).to_lowercase()
 }
+fn catalog_keys(title:&str)->(String,String){
+    let trimmed=title.trim_start_matches(|c:char|c.is_whitespace()||matches!(c,'«'|'»'|'"'|'\''|'“'|'”'|'—'|'-'));
+    let initial=trimmed.chars().next().and_then(|c|c.to_uppercase().next()).filter(|c|matches!(*c,'А'..='Я'|'Ё'|'A'..='Z')).map(|c|c.to_string()).unwrap_or_else(||"#".into());
+    (trimmed.to_lowercase().replace('ё',"е"),initial)
+}
+fn write_catalog(c:&Connection,id:&str,format:&str,m:&Metadata,cover:bool,imported:&str)->anyhow::Result<()> {
+    let (key,initial)=catalog_keys(&m.title);
+    let mut summary=m.clone();summary.description.clear();summary.comments.clear();
+    let search=search_index(m);
+    c.execute("INSERT INTO catalog(book_id,format,summary,search,title_key,initial,has_cover,imported_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(book_id) DO UPDATE SET format=excluded.format,summary=excluded.summary,search=excluded.search,title_key=excluded.title_key,initial=excluded.initial,has_cover=excluded.has_cover",params![id,format,serde_json::to_string(&summary)?,search,key,initial,cover,imported])?;
+    let rowid:i64=c.query_row("SELECT rowid FROM catalog WHERE book_id=?1",[id],|r|r.get(0))?;
+    c.execute("DELETE FROM catalog_fts WHERE rowid=?1",[rowid])?;
+    c.execute("INSERT INTO catalog_fts(rowid,book_id,search) VALUES(?1,?2,?3)",params![rowid,id,search])?;
+    Ok(())
+}
 async fn update(State(app):State<App>,Path(id):Path<String>,Json(m):Json<Metadata>)->Result<Json<Value>> {
     if m.rating>5 || m.title.trim().is_empty(){return Err(invalid("Title required; rating must be 0–5"));}
     task(app,move|_,c|{
-        let n=c.execute("UPDATE books SET metadata=?1,search=?2 WHERE id=?3",params![serde_json::to_string(&m)?,search_index(&m),id])?;
-        if n==0{return Err(missing());} Ok(Json(json!({"ok":true})))
+        let tx=c.unchecked_transaction()?;
+        let n=tx.execute("UPDATE books SET metadata=?1,search=?2 WHERE id=?3",params![serde_json::to_string(&m)?,search_index(&m),id])?;
+        if n==0{return Err(missing());}
+        let (format,cover,imported):(String,bool,String)=tx.query_row("SELECT format,has_cover,imported_at FROM catalog WHERE book_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        write_catalog(&tx,&id,&format,&m,cover,&imported)?;tx.commit()?;Ok(Json(json!({"ok":true})))
     }).await
 }
 #[derive(Deserialize)] struct Import { path:PathBuf }
-#[derive(Clone,Default,Serialize)] struct Report { imported:u64,duplicates:u64,failed:u64,errors:Vec<String> }
+#[derive(Clone,Default,Serialize)] struct Report { imported:u64,duplicates:u64,failed:u64,errors:Vec<String>,recovered:u64,warnings:Vec<String> }
 impl Report {
     fn error(&mut self, p:&FsPath,e:impl std::fmt::Display){self.failed+=1;if self.errors.len()<100{self.errors.push(format!("{}: {e}",p.display()).chars().take(1024).collect());}}
 }
-fn add(c:&Connection,library:&FsPath,path:&FsPath,bytes:&[u8])->anyhow::Result<bool>{
+fn add(c:&Connection,library:&FsPath,path:&FsPath,ext:&str,bytes:&[u8])->anyhow::Result<(bool,bool)>{
     let id=hex::encode(Sha256::digest(bytes));
-    if c.query_row("SELECT 1 FROM books WHERE id=?1",[&id],|r|r.get::<_,i64>(0)).optional()?.is_some(){return Ok(false);}
-    let ext=books::extension(path);
-    let mut parsed=books::parse(&ext,bytes)?;
+    if c.query_row("SELECT 1 FROM books WHERE id=?1",[&id],|r|r.get::<_,i64>(0)).optional()?.is_some(){return Ok((false,false));}
+    let mut parsed=books::parse(ext,bytes)?;
     if parsed.meta.title.trim().is_empty(){parsed.meta.title=path.file_stem().and_then(|n|n.to_str()).unwrap_or("Untitled").into();}
     let target=library.join(format!("{id}.{ext}"));
     std::fs::create_dir_all(library)?;
@@ -172,17 +222,21 @@ fn add(c:&Connection,library:&FsPath,path:&FsPath,bytes:&[u8])->anyhow::Result<b
     let n=tx.execute("INSERT OR IGNORE INTO books(id,format,path,metadata,search,text,cover_type,cover) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![id,ext,target.to_string_lossy(),serde_json::to_string(&parsed.meta)?,search_index(&parsed.meta),parsed.text,kind,cover])?;
     if n>0 {
+        let imported:String=tx.query_row("SELECT imported_at FROM books WHERE id=?1",[&id],|r|r.get(0))?;
+        write_catalog(&tx,&id,&ext,&parsed.meta,kind.is_some(),&imported)?;
         tx.execute("INSERT INTO book_chapters(book_id,chapters) VALUES(?1,?2)",params![id,serde_json::to_string(&parsed.chapters)?])?;
         for (index,image) in parsed.illustrations.iter().enumerate(){tx.execute("INSERT INTO book_illustrations(book_id,image_index,byte_offset,alt,mime,data) VALUES (?1,?2,?3,?4,?5,?6)",params![id,index as u64,image.offset as u64,image.alt,image.mime,image.bytes])?;}
     }
     tx.commit()?;
-    Ok(n>0)
+    Ok((n>0,parsed.recovered))
 }
 fn import_file(c:&Connection,lib:&FsPath,p:&FsPath,r:&mut Report,imports:&Imports,id:Option<&str>){
-    let mut do_add=|name:&FsPath,data:&[u8]|{if imports.cancelled(id){return;}match add(c,lib,name,data){Ok(true)=>r.imported+=1,Ok(false)=>r.duplicates+=1,Err(e)=>r.error(name,e)};if let Some(id)=id{let _=imports.change(id,|j|j.report=r.clone());}};
-    match books::extension(p).as_str(){
-        "fb2"|"epub"=>match books::read_bounded(p,books::MAX_BOOK){Ok(data)=>do_add(p,&data),Err(e)=>r.error(p,e)},
-        "zip"=>{if let Err(e)=books::archive_files(p,||!imports.cancelled(id),&mut do_add){r.error(p,e);}},
+    let format=match books::detect_format(p){Ok(f)=>f,Err(e)=>{r.error(p,e);return;}};
+    let mut do_add=|name:&FsPath,ext:&str,data:anyhow::Result<Vec<u8>>|{if imports.cancelled(id){return;}match data.and_then(|data|add(c,lib,name,ext,&data)){
+        Ok((true,recovered))=>{r.imported+=1;if recovered{r.recovered+=1;if r.warnings.len()<100{r.warnings.push(format!("{}: FB2 structure recovered; check the extracted text, original preserved",name.display()).chars().take(1024).collect());}}},Ok((false,_))=>r.duplicates+=1,Err(e)=>r.error(name,e)};if let Some(id)=id{let _=imports.change(id,|j|j.report=r.clone());}};
+    match format.as_str(){
+        "fb2"|"epub"=>do_add(p,&format,books::read_bounded(p,books::MAX_BOOK)),
+        "zip"=>{if let Err(e)=books::archive_files(p,||!imports.cancelled(id),|name,data|{let entry=p.join(name);do_add(&entry,&books::extension(name),data);}){r.error(p,e);}},
         _=>{}
     }
 }
@@ -298,6 +352,59 @@ async fn get_cover(State(app):State<App>,Path(id):Path<String>)->Result<Response
         Ok(([(header::CONTENT_TYPE,kind)],Body::from(bytes)).into_response())
     }).await
 }
+async fn thumbnail(State(app):State<App>,Path(id):Path<String>)->Result<Response>{
+    let permit=app.2.clone().acquire_owned().await.map_err(|e|ApiError(StatusCode::SERVICE_UNAVAILABLE,e.to_string()))?;
+    task(app,move|_,c|{
+        let _permit=permit;
+        let cached:Option<Option<Vec<u8>>>=c.query_row("SELECT data FROM thumbnails WHERE book_id=?1",[&id],|r|r.get(0)).optional()?;
+        let data=match cached{Some(data)=>data,None=>{
+            let original:Vec<u8>=c.query_row("SELECT cover FROM books WHERE id=?1 AND cover IS NOT NULL",[&id],|r|r.get(0)).optional()?.ok_or_else(missing)?;
+            let data=books::thumbnail(&original).ok();
+            c.execute("INSERT OR IGNORE INTO thumbnails(book_id,data) VALUES(?1,?2)",params![id,data])?;data
+        }};
+        let bytes=data.ok_or_else(missing)?;
+        Ok(([(header::CONTENT_TYPE,"image/jpeg")],Body::from(bytes)).into_response())
+    }).await
+}
+fn cover_client()->anyhow::Result<reqwest::Client>{
+    Ok(reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).user_agent("LibraryBooks/0.3.0 (manual cover lookup)").redirect(reqwest::redirect::Policy::custom(|attempt|{if attempt.previous().len()>=3||attempt.url().scheme()!="https"||!matches!(attempt.url().host_str(),Some("openlibrary.org"|"covers.openlibrary.org")){attempt.stop()}else{attempt.follow()}})).build()?)
+}
+fn provider_error(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::BAD_GATEWAY,e.to_string())}
+async fn bounded_response(mut response:reqwest::Response,limit:usize)->Result<Vec<u8>>{
+    response=response.error_for_status().map_err(provider_error)?;
+    if response.content_length().is_some_and(|n|n>limit as u64){return Err(provider_error("Provider response exceeds size limit"));}
+    let mut bytes=Vec::new();while let Some(chunk)=response.chunk().await.map_err(provider_error)?{if bytes.len()+chunk.len()>limit{return Err(provider_error("Provider response exceeds size limit"));}bytes.extend_from_slice(&chunk);}Ok(bytes)
+}
+#[derive(Deserialize)] struct CoverResults{docs:Vec<CoverResult>}
+#[derive(Deserialize,Serialize)] struct CoverResult{cover_i:Option<u64>,title:Option<String>,author_name:Option<Vec<String>>}
+async fn cover_search(State(app):State<App>,Path(id):Path<String>)->Result<Json<Value>>{
+    let m:Metadata=task(app,move|_,c|{let raw:String=c.query_row("SELECT metadata FROM books WHERE id=?1",[id],|r|r.get(0)).optional()?.ok_or_else(missing)?;Ok(serde_json::from_str(&raw)?)}).await?;
+    let title:String=m.title.chars().take(200).collect();let author:String=m.author.chars().take(200).collect();
+    let response=cover_client()?.get("https://openlibrary.org/search.json").query(&[("title",title.as_str()),("author",author.as_str()),("fields","title,author_name,cover_i"),("limit","8")]).send().await.map_err(provider_error)?;
+    let bytes=bounded_response(response,512*1024).await?;let results:CoverResults=serde_json::from_slice(&bytes).map_err(provider_error)?;
+    let docs:Vec<_>=results.docs.into_iter().filter(|r|r.cover_i.is_some()).take(8).collect();Ok(Json(json!({"provider":"Open Library","items":docs})))
+}
+async fn fetch_cover(id:u64)->Result<Vec<u8>>{
+    if id==0{return Err(invalid("Invalid cover identifier"));}
+    let response=cover_client()?.get(format!("https://covers.openlibrary.org/b/id/{id}-M.jpg?default=false")).send().await.map_err(provider_error)?;
+    let bytes=bounded_response(response,2*1024*1024).await?;
+    if !bytes.starts_with(&[0xff,0xd8,0xff]){return Err(provider_error("Provider did not return a JPEG cover"));}Ok(bytes)
+}
+async fn cover_candidate(State(app):State<App>,Path((id,cover_id)):Path<(String,u64)>)->Result<Response>{
+    task(app,move|_,c|{if c.query_row("SELECT 1 FROM catalog WHERE book_id=?1",[id],|r|r.get::<_,i64>(0)).optional()?.is_none(){return Err(missing());}Ok(())}).await?;
+    let bytes=fetch_cover(cover_id).await?;Ok(([(header::CONTENT_TYPE,"image/jpeg")],Body::from(bytes)).into_response())
+}
+#[derive(Deserialize)] struct CoverChoice{cover_id:u64}
+async fn cover_select(State(app):State<App>,Path(id):Path<String>,Json(choice):Json<CoverChoice>)->Result<Json<Value>>{
+    let bytes=fetch_cover(choice.cover_id).await?;
+    let permit=app.2.clone().acquire_owned().await.map_err(provider_error)?;
+    task(app,move|_,c|{let _permit=permit;let thumb=books::thumbnail(&bytes).map_err(provider_error)?;
+        let tx=c.unchecked_transaction()?;
+        if tx.execute("UPDATE books SET cover_type='image/jpeg',cover=?1 WHERE id=?2",params![bytes,id])?==0{return Err(missing());}
+        tx.execute("UPDATE catalog SET has_cover=1 WHERE book_id=?1",[&id])?;
+        tx.execute("INSERT INTO thumbnails(book_id,data) VALUES(?1,?2) ON CONFLICT(book_id) DO UPDATE SET data=excluded.data",params![id,thumb])?;tx.commit()?;Ok(Json(json!({"ok":true})))
+    }).await
+}
 const PAGE_SIZE:usize=1400;
 fn split_pages(text:&str)->Vec<&str>{
     let mut pages=Vec::new(); let mut start=0;let mut end=0;
@@ -361,7 +468,17 @@ async fn save_progress(State(app):State<App>,Path(id):Path<String>,Json(p):Json<
         if p.page>=split_pages(&text).len() as u64{return Err(invalid("Invalid page"));}
         let next=rev+1;
         tx.execute("INSERT INTO progress(book_id,page,revision) VALUES(?1,?2,?3) ON CONFLICT(book_id) DO UPDATE SET page=excluded.page,revision=excluded.revision,updated_at=CURRENT_TIMESTAMP",params![id,p.page,next])?;
+        tx.execute("INSERT INTO reading_state(book_id,status) VALUES(?1,'reading') ON CONFLICT(book_id) DO UPDATE SET status='reading',updated_at=CURRENT_TIMESTAMP",[&id])?;
         tx.commit()?;Ok(Json(Progress{page:p.page,revision:next}))
+    }).await
+}
+#[derive(Deserialize)] struct Reading { status:String }
+async fn set_reading(State(app):State<App>,Path(id):Path<String>,Json(r):Json<Reading>)->Result<Json<Value>>{
+    if !matches!(r.status.as_str(),"reading"|"finished"|"unread"){return Err(invalid("Invalid reading status"));}
+    task(app,move|_,c|{
+        if !c.query_row("SELECT 1 FROM books WHERE id=?1",[&id],|r|r.get::<_,i64>(0)).optional()?.is_some(){return Err(missing());}
+        c.execute("INSERT INTO reading_state(book_id,status) VALUES(?1,?2) ON CONFLICT(book_id) DO UPDATE SET status=excluded.status,updated_at=CURRENT_TIMESTAMP",params![id,r.status])?;
+        Ok(Json(json!({"status":r.status})))
     }).await
 }
 #[cfg(test)]
