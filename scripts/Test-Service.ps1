@@ -1,5 +1,31 @@
 param([Parameter(Mandatory)][string]$ExePath,[switch]$Scm)
 $ErrorActionPreference = 'Stop'
+
+function Read-JsonArray([string]$Json) {
+    # Invoke-RestMethod can return a JSON array as one pipeline object, even for [].
+    # Decode explicitly and preserve exactly one array, not its pipeline enumeration.
+    $rows = ConvertFrom-Json -InputObject $Json -NoEnumerate
+    if ($rows -isnot [array]) { throw 'Expected a JSON array from API' }
+    return ,$rows
+}
+
+function Get-ApiArray([string]$Uri, [hashtable]$Headers) {
+    $response = Invoke-WebRequest -Uri $Uri -Headers $Headers -TimeoutSec 30
+    $rows = Read-JsonArray -Json $response.Content
+    return ,$rows
+}
+
+# Fail early if the PowerShell runtime changes array enumeration semantics.
+foreach ($fixture in @(
+    @{ json = '[]'; count = 0 },
+    @{ json = '[{"id":"one"}]'; count = 1 },
+    @{ json = '[{"id":"one"},{"id":"two"}]'; count = 2 }
+)) {
+    $rows = Read-JsonArray -Json $fixture.json
+    if ($rows -isnot [array] -or $rows.Count -ne $fixture.count) {
+        throw "JSON array decoder regression: $($fixture.json)"
+    }
+}
 if ($Scm -and $env:GITHUB_ACTIONS -ne 'true') { throw 'SCM smoke test is restricted to the disposable GitHub Actions runner.' }
 $exe = (Resolve-Path -LiteralPath $ExePath).Path
 $baseDirectory = if ($Scm) { $env:ProgramData } else { [IO.Path]::GetTempPath() }
@@ -59,7 +85,7 @@ try {
     if ($import.imported -ne 1 -or $import.failed -ne 0) { throw "Import failed: $($import | ConvertTo-Json -Compress)" }
     $duplicate = Invoke-RestMethod "$base/import" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
     if ($duplicate.duplicates -ne 1 -or $duplicate.imported -ne 0) { throw 'Deduplication failed' }
-    $books = @(Invoke-RestMethod "$base/books?q=Smoke" -Headers $headers)
+    $books = Get-ApiArray -Uri "$base/books?q=Smoke" -Headers $headers
     if ($books.Count -ne 1 -or $books[0].metadata.title -ne 'Smoke Library Book') { throw 'Search or metadata failed' }
     $id = $books[0].id
     $page = Invoke-RestMethod "$base/books/$id/page?index=0" -Headers $headers
@@ -98,11 +124,11 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if ($job.status -ne 'completed' -or $job.imported -ne 1 -or $job.duplicates -ne 1 -or $job.failed -ne 0) { throw "ZIP background import failed: $($job | ConvertTo-Json -Compress)" }
-    $epubBook = @(Invoke-RestMethod "$base/books?q=Smoke%20EPUB" -Headers $headers)
+    $epubBook = Get-ApiArray -Uri "$base/books?q=Smoke%20EPUB" -Headers $headers
     if ($epubBook.Count -ne 1) { throw 'EPUB search failed' }
     $epubPage = Invoke-RestMethod "$base/books/$($epubBook[0].id)/page?index=0" -Headers $headers
     if ($epubPage.text -notmatch 'EPUB smoke text') { throw 'EPUB extraction failed' }
-    $history = @(Invoke-RestMethod "$base/imports" -Headers $headers)
+    $history = Get-ApiArray -Uri "$base/imports" -Headers $headers
     if ($history.Count -lt 1 -or $history[0].id -ne $job.id) { throw 'Job history failed' }
     $invalidJob = Invoke-RestMethod "$base/imports" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{path=(Join-Path $root 'missing.fb2')} | ConvertTo-Json)
     for ($i = 0; $i -lt 60; $i++) {
@@ -111,15 +137,27 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if ($invalidJob.status -ne 'failed' -or !$invalidJob.error) { throw 'Invalid import source was not reported' }
-    $compact = @(Invoke-RestMethod "$base/books?q=Smoke&letter=S&sort=title&compact=true&limit=1" -Headers $headers)
+    $compact = Get-ApiArray -Uri "$base/books?q=Smoke&letter=S&sort=title&compact=true&limit=1" -Headers $headers
     if ($compact.Count -ne 1 -or $compact[0].metadata.title -ne 'Smoke EPUB') { throw 'Compact alphabet catalog failed' }
-    $filtered = @(Invoke-RestMethod "$base/books?format=fb2&compact=true" -Headers $headers)
+    $filtered = Get-ApiArray -Uri "$base/books?format=fb2&compact=true" -Headers $headers
     if ($filtered.Count -ne 1 -or $filtered[0].id -ne $id) { throw 'Format filter failed' }
-    $reading = @(Invoke-RestMethod "$base/books?reading=true&compact=true" -Headers $headers)
+    $reading = Get-ApiArray -Uri "$base/books?reading=true&compact=true" -Headers $headers
     if ($reading.Count -ne 1 -or $reading[0].id -ne $id) { throw 'Reading list failed' }
-    $null = Invoke-RestMethod "$base/books/$id/reading" -Method Put -Headers $headers -ContentType 'application/json' -Body '{"status":"finished"}'
-    $reading = @(Invoke-RestMethod "$base/books?reading=true" -Headers $headers)
-    if ($reading.Count -ne 0) { throw 'Finished book remains in reading list' }
+    $finished = Invoke-RestMethod "$base/books/$id/reading" -Method Put -Headers $headers -ContentType 'application/json' -Body '{"status":"finished"}'
+    if ($finished.status -ne 'finished') { throw 'Finished status response mismatch' }
+    $detail = Invoke-RestMethod "$base/books/$id" -Headers $headers
+    if ($detail.reading_status -ne 'finished' -or $detail.revision -ne $saved.revision -or $detail.page -ne $saved.page) {
+        throw 'Finishing a book did not preserve reading status and progress'
+    }
+    $allBooks = Get-ApiArray -Uri "$base/books" -Headers $headers
+    if ($allBooks.Count -ne 2 -or $id -notin $allBooks.id) { throw 'Finished book must remain in the catalog' }
+    foreach ($compactMode in @('true','false')) {
+        $reading = Get-ApiArray -Uri "$base/books?reading=true&compact=$compactMode" -Headers $headers
+        if ($reading.Count -ne 0) { throw "Finished book remains in reading list (compact=$compactMode): $($reading | ConvertTo-Json -Compress -Depth 5)" }
+    }
+    $reopened = Invoke-RestMethod "$base/books/$id/reading" -Method Put -Headers $headers -ContentType 'application/json' -Body '{"status":"reading"}'
+    $reading = Get-ApiArray -Uri "$base/books?reading=true" -Headers $headers
+    if ($reopened.status -ne 'reading' -or $reading.Count -ne 1 -or $reading[0].id -ne $id) { throw 'Reopening a finished book failed' }
     $renamed = Join-Path $root 'disguised.fb2'
     Copy-Item -LiteralPath $epub -Destination $renamed
     $result = Invoke-RestMethod "$base/import" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{path=$renamed} | ConvertTo-Json)
