@@ -32,7 +32,7 @@ async fn api(method:String,path:String,body:Option<Value>)->Result<Value,ApiErro
         let data:Value=response.json().await.unwrap_or(Value::Null);
         return Err(ApiError{status:status.as_u16(),error:data["error"].as_str().unwrap_or("Service request failed").into()});
     }
-    if path.ends_with("/cover"){
+    if path.ends_with("/cover") || path.contains("/illustrations/"){
         let mime=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("image/png").to_owned();
         let bytes=response.bytes().await.map_err(fail)?;
         return Ok(Value::String(format!("data:{mime};base64,{}",STANDARD.encode(bytes))));

@@ -1,9 +1,11 @@
-param([Parameter(Mandatory)][string]$ExePath)
+param([Parameter(Mandatory)][string]$ExePath,[switch]$Scm)
 $ErrorActionPreference = 'Stop'
+if ($Scm -and $env:GITHUB_ACTIONS -ne 'true') { throw 'SCM smoke test is restricted to the disposable GitHub Actions runner.' }
 $exe = (Resolve-Path -LiteralPath $ExePath).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("LibraryBooks-smoke-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
 $process = $null
+$registered = $false
 try {
     $configPath = Join-Path $root 'config.json'
     $libraryPath = Join-Path $root 'library'
@@ -15,12 +17,22 @@ try {
     try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
     $config.listen = "127.0.0.1:$port"
     [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-    $process = Start-Process -FilePath $exe -ArgumentList @('--config', ('"' + $configPath + '"')) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
+    if ($Scm) {
+        if (Get-Service PersonalBookLibrary -ErrorAction SilentlyContinue) { throw 'Test service already exists' }
+        $command = '"' + $exe + '" --service --config "' + $configPath + '"'
+        & sc.exe create PersonalBookLibrary binPath= $command start= demand
+        if ($LASTEXITCODE -ne 0) { throw 'SCM registration failed' }
+        $registered = $true
+        Start-Service PersonalBookLibrary
+        if ((Get-Service PersonalBookLibrary).Status -ne 'Running') { throw 'SCM service is not running' }
+    } else {
+        $process = Start-Process -FilePath $exe -ArgumentList @('--config', ('"' + $configPath + '"')) -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root 'stdout.log') -RedirectStandardError (Join-Path $root 'stderr.log')
+    }
     $headers = @{ Authorization = "Bearer $($config.token)" }
     $base = "http://$($config.listen)/api/v1"
     $ready = $false
     for ($i = 0; $i -lt 30; $i++) {
-        if ($process.HasExited) { throw "Service exited: $($process.ExitCode)" }
+        if ($process -and $process.HasExited) { throw "Service exited: $($process.ExitCode)" }
         try {
             $health = Invoke-RestMethod "$base/health" -Headers $headers -TimeoutSec 2
             if ($health.status -eq 'ok') { $ready = $true; break }
@@ -34,7 +46,7 @@ try {
         if (!$_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 401) { throw }
     }
     $sample = Join-Path $root 'smoke.fb2'
-    $xml = '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><genre>sf</genre><author><first-name>Test</first-name><last-name>Author</last-name></author><book-title>Smoke Library Book</book-title></title-info></description><body><section><p>Smoke test text.</p></section></body></FictionBook>'
+    $xml = '<?xml version="1.0" encoding="UTF-8"?><FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><genre>sf</genre><author><first-name>Test</first-name><last-name>Author</last-name></author><book-title>Smoke Library Book</book-title></title-info></description><body><section><title><p>First chapter</p></title><p>Smoke test text.</p><image l:href="#pic"/></section></body><binary id="pic">iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY2sAAAAASUVORK5CYII=</binary></FictionBook>'
     [IO.File]::WriteAllText($sample, $xml, [Text.UTF8Encoding]::new($false))
     $body = @{ path = $sample } | ConvertTo-Json
     $import = Invoke-RestMethod "$base/import" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
@@ -46,12 +58,53 @@ try {
     $id = $books[0].id
     $page = Invoke-RestMethod "$base/books/$id/page?index=0" -Headers $headers
     if ($page.text -notmatch 'Smoke test text') { throw 'Reader text failed' }
+    $chapters = Invoke-RestMethod "$base/books/$id/chapters" -Headers $headers
+    if (!$chapters.indexed -or $chapters.items[0].title -ne 'First chapter') { throw 'Chapter extraction failed' }
+    if (@($page.illustrations).Count -ne 1) { throw 'Illustration indexing failed' }
+    $image = Invoke-WebRequest "$base/books/$id/illustrations/0" -Headers $headers
+    if ($image.StatusCode -ne 200 -or $image.Headers['Content-Type'] -notmatch 'image/png') { throw 'Illustration delivery failed' }
     $progress = Invoke-RestMethod "$base/books/$id/progress" -Headers $headers
     $update = @{ page = 0; revision = $progress.revision } | ConvertTo-Json
     $saved = Invoke-RestMethod "$base/books/$id/progress" -Headers $headers -Method Put -ContentType 'application/json' -Body $update
     if ($saved.revision -ne ($progress.revision + 1)) { throw 'Progress revision failed' }
     $stored = @(Get-ChildItem -LiteralPath $libraryPath -Filter '*.fb2' -File)
     if ($stored.Count -ne 1 -or !(Test-Path -LiteralPath $sample)) { throw 'Library copy or source preservation failed' }
+    $epub = Join-Path $root 'sample.epub'
+    $archive = [IO.Compression.ZipFile]::Open($epub, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $entries = @{
+            'META-INF/container.xml' = '<container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>'
+            'OPS/content.opf' = '<package><metadata><title>Smoke EPUB</title></metadata><manifest><item id="chapter" href="Chapter%201.xhtml"/></manifest><spine><itemref idref="chapter"/></spine></package>'
+            'OPS/Chapter 1.xhtml' = '<html><body><h1>EPUB chapter</h1><p>EPUB smoke text.</p></body></html>'
+        }
+        foreach ($entry in $entries.GetEnumerator()) {
+            $writer = [IO.StreamWriter]::new($archive.CreateEntry($entry.Key).Open(), [Text.UTF8Encoding]::new($false))
+            try { $writer.Write($entry.Value) } finally { $writer.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+    $zip = Join-Path $root 'books.zip'
+    Compress-Archive -LiteralPath $sample,$epub -DestinationPath $zip
+    $job = Invoke-RestMethod "$base/imports" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{path=$zip} | ConvertTo-Json)
+    if (!$job.id) { throw 'Missing import job id' }
+    for ($i = 0; $i -lt 60; $i++) {
+        $job = Invoke-RestMethod "$base/imports/$($job.id)" -Headers $headers
+        if ($job.status -in @('completed','failed','cancelled')) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($job.status -ne 'completed' -or $job.imported -ne 1 -or $job.duplicates -ne 1 -or $job.failed -ne 0) { throw "ZIP background import failed: $($job | ConvertTo-Json -Compress)" }
+    $epubBook = @(Invoke-RestMethod "$base/books?q=Smoke%20EPUB" -Headers $headers)
+    if ($epubBook.Count -ne 1) { throw 'EPUB search failed' }
+    $epubPage = Invoke-RestMethod "$base/books/$($epubBook[0].id)/page?index=0" -Headers $headers
+    if ($epubPage.text -notmatch 'EPUB smoke text') { throw 'EPUB extraction failed' }
+    $history = @(Invoke-RestMethod "$base/imports" -Headers $headers)
+    if ($history.Count -lt 1 -or $history[0].id -ne $job.id) { throw 'Job history failed' }
+    $invalidJob = Invoke-RestMethod "$base/imports" -Method Post -Headers $headers -ContentType 'application/json' -Body (@{path=(Join-Path $root 'missing.fb2')} | ConvertTo-Json)
+    for ($i = 0; $i -lt 60; $i++) {
+        $invalidJob = Invoke-RestMethod "$base/imports/$($invalidJob.id)" -Headers $headers
+        if ($invalidJob.status -in @('completed','failed','cancelled')) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($invalidJob.status -ne 'failed' -or !$invalidJob.error) { throw 'Invalid import source was not reported' }
     Write-Host 'API smoke test passed.'
 } catch {
     foreach ($log in @('stdout.log','stderr.log')) {
@@ -61,4 +114,8 @@ try {
     throw
 } finally {
     if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force; $process.WaitForExit() }
+    if ($registered) {
+        Stop-Service PersonalBookLibrary -ErrorAction SilentlyContinue
+        & sc.exe delete PersonalBookLibrary
+    }
 }

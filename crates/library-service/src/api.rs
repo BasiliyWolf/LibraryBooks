@@ -5,12 +5,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{future::Future, path::{Path as FsPath, PathBuf}, sync::Arc};
+use std::{collections::VecDeque, future::Future, path::{Path as FsPath, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
-struct App(Arc<Config>);
+struct App(Arc<Config>, Arc<Imports>);
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
 type Result<T> = std::result::Result<T, ApiError>;
@@ -38,7 +38,9 @@ fn init(cfg: &Config) -> anyhow::Result<()> {
         metadata TEXT NOT NULL, search TEXT NOT NULL, text TEXT NOT NULL, cover_type TEXT, cover BLOB, imported_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS progress(book_id TEXT PRIMARY KEY REFERENCES books(id), page INTEGER NOT NULL,
         revision INTEGER NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")?; Ok(())
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS book_chapters(book_id TEXT PRIMARY KEY REFERENCES books(id), chapters TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS book_illustrations(book_id TEXT NOT NULL REFERENCES books(id), image_index INTEGER NOT NULL, byte_offset INTEGER NOT NULL, alt TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(book_id,image_index));")?; Ok(())
 }
 async fn task<T: Send+'static, F: FnOnce(&Config,Connection)->Result<T>+Send+'static>(app: App, f:F)->Result<T> {
     tokio::task::spawn_blocking(move || { let c=db(&app.0)?; f(&app.0,c) }).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?
@@ -50,29 +52,45 @@ async fn auth(State(app):State<App>, req:Request, next:Next)->Response {
     }
     next.run(req).await
 }
-pub struct Server { listener:TcpListener, router:Router }
+pub struct Server { listener:TcpListener, router:Router, app:App }
 impl Server {
     pub async fn run(self, shutdown:impl Future<Output=()>+Send+'static)->anyhow::Result<()> {
-        axum::serve(self.listener,self.router).with_graceful_shutdown(shutdown).await?; Ok(())
+        let worker = tokio::spawn(import_worker(self.app.clone()));
+        let imports = self.app.1.clone();
+        let stopping = imports.clone();
+        let result = axum::serve(self.listener,self.router).with_graceful_shutdown(async move {
+            shutdown.await;
+            stopping.stop.store(true, Ordering::Release);
+            stopping.wake.notify_one();
+        }).await;
+        imports.stop.store(true, Ordering::Release);
+        imports.wake.notify_one();
+        worker.await?;
+        result?; Ok(())
     }
 }
 pub async fn prepare(path:PathBuf)->anyhow::Result<Server> {
     let cfg=Config::load(&path)?;
     init(&cfg)?;
     let listener=TcpListener::bind(cfg.listen).await?;
-    let app=App(Arc::new(cfg));
+    let app=App(Arc::new(cfg), Arc::new(Imports::default()));
     let router=Router::new()
         .route("/api/v1/health",get(||async {Json(json!({"status":"ok","version":env!("CARGO_PKG_VERSION")}))}))
         .route("/api/v1/books",get(list))
         .route("/api/v1/import",post(import))
+        .route("/api/v1/imports",get(list_imports).post(start_import))
+        .route("/api/v1/imports/{id}",get(get_import))
+        .route("/api/v1/imports/{id}/cancel",post(cancel_import))
         .route("/api/v1/settings",get(settings).put(save_settings))
         .route("/api/v1/books/{id}",get(detail).put(update))
         .route("/api/v1/books/{id}/cover",get(get_cover))
         .route("/api/v1/books/{id}/page",get(page))
+        .route("/api/v1/books/{id}/chapters",get(chapters))
+        .route("/api/v1/books/{id}/illustrations/{index}",get(illustration))
         .route("/api/v1/books/{id}/progress",get(progress).put(save_progress))
         .route_layer(middleware::from_fn_with_state(app.clone(),auth))
-        .with_state(app);
-    Ok(Server{listener,router})
+        .with_state(app.clone());
+    Ok(Server{listener,router,app})
 }
 pub async fn serve(path:PathBuf,shutdown:impl Future<Output=()>+Send+'static)->anyhow::Result<()> { prepare(path).await?.run(shutdown).await }
 fn root(cfg:&Config,c:&Connection)->Result<PathBuf> {
@@ -84,7 +102,9 @@ async fn settings(State(app):State<App>)->Result<Json<Value>> {
 }
 #[derive(Deserialize)] struct Settings { library:PathBuf }
 async fn save_settings(State(app):State<App>,Json(s):Json<Settings>)->Result<Json<Value>> {
+    let guard=app.1.gate.clone().try_lock_owned().map_err(|_|ApiError(StatusCode::CONFLICT,"Import in progress".into()))?;
     task(app,move |cfg,mut c|{
+        let _guard=guard;
         if !s.library.is_absolute(){return Err(invalid("Use an absolute library path"));}
         let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let n:i64=tx.query_row("SELECT count(*) FROM books",[],|r|r.get(0))?;
@@ -126,9 +146,9 @@ async fn update(State(app):State<App>,Path(id):Path<String>,Json(m):Json<Metadat
     }).await
 }
 #[derive(Deserialize)] struct Import { path:PathBuf }
-#[derive(Default,Serialize)] struct Report { imported:u64,duplicates:u64,failed:u64,errors:Vec<String> }
+#[derive(Clone,Default,Serialize)] struct Report { imported:u64,duplicates:u64,failed:u64,errors:Vec<String> }
 impl Report {
-    fn error(&mut self, p:&FsPath,e:impl std::fmt::Display){self.failed+=1;if self.errors.len()<100{self.errors.push(format!("{}: {e}",p.display()));}}
+    fn error(&mut self, p:&FsPath,e:impl std::fmt::Display){self.failed+=1;if self.errors.len()<100{self.errors.push(format!("{}: {e}",p.display()).chars().take(1024).collect());}}
 }
 fn add(c:&Connection,library:&FsPath,path:&FsPath,bytes:&[u8])->anyhow::Result<bool>{
     let id=hex::encode(Sha256::digest(bytes));
@@ -148,35 +168,128 @@ fn add(c:&Connection,library:&FsPath,path:&FsPath,bytes:&[u8])->anyhow::Result<b
         Err(e)=>return Err(e.into()),
     }
     let (kind,cover)=match parsed.cover{Some((k,v))=>(Some(k),Some(v)),None=>(None,None)};
-    let n=c.execute("INSERT OR IGNORE INTO books(id,format,path,metadata,search,text,cover_type,cover) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    let tx=c.unchecked_transaction()?;
+    let n=tx.execute("INSERT OR IGNORE INTO books(id,format,path,metadata,search,text,cover_type,cover) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![id,ext,target.to_string_lossy(),serde_json::to_string(&parsed.meta)?,search_index(&parsed.meta),parsed.text,kind,cover])?;
+    if n>0 {
+        tx.execute("INSERT INTO book_chapters(book_id,chapters) VALUES(?1,?2)",params![id,serde_json::to_string(&parsed.chapters)?])?;
+        for (index,image) in parsed.illustrations.iter().enumerate(){tx.execute("INSERT INTO book_illustrations(book_id,image_index,byte_offset,alt,mime,data) VALUES (?1,?2,?3,?4,?5,?6)",params![id,index as u64,image.offset as u64,image.alt,image.mime,image.bytes])?;}
+    }
+    tx.commit()?;
     Ok(n>0)
 }
-fn import_file(c:&Connection,lib:&FsPath,p:&FsPath,r:&mut Report){
-    let mut do_add=|name:&FsPath,data:&[u8]|match add(c,lib,name,data){Ok(true)=>r.imported+=1,Ok(false)=>r.duplicates+=1,Err(e)=>r.error(name,e)};
+fn import_file(c:&Connection,lib:&FsPath,p:&FsPath,r:&mut Report,imports:&Imports,id:Option<&str>){
+    let mut do_add=|name:&FsPath,data:&[u8]|{if imports.cancelled(id){return;}match add(c,lib,name,data){Ok(true)=>r.imported+=1,Ok(false)=>r.duplicates+=1,Err(e)=>r.error(name,e)};if let Some(id)=id{let _=imports.change(id,|j|j.report=r.clone());}};
     match books::extension(p).as_str(){
         "fb2"|"epub"=>match books::read_bounded(p,books::MAX_BOOK){Ok(data)=>do_add(p,&data),Err(e)=>r.error(p,e)},
-        "zip"=>match books::archive_files(p){Ok(entries)=>for (name,data) in entries{do_add(&name,&data)},Err(e)=>r.error(p,e)},
+        "zip"=>{if let Err(e)=books::archive_files(p,||!imports.cancelled(id),&mut do_add){r.error(p,e);}},
         _=>{}
     }
 }
-async fn import(State(app):State<App>,Json(i):Json<Import>)->Result<Json<Report>>{
-    if !i.path.is_absolute()||!i.path.exists(){return Err(invalid("Source must be an existing absolute path"));}
-    task(app,move|cfg,mut c|{
-        // Single write transaction prevents races with settings changes and concurrent import.
-        let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let library=root(cfg,&tx)?;
-        let canonical=library.canonicalize().context("Cannot access library folder")?;
-        if i.path.canonicalize()?.starts_with(&canonical){return Err(invalid("Source cannot be inside library"));}
-        let mut report=Report::default();
-        if i.path.is_file(){import_file(&tx,&library,&i.path,&mut report);}
-        else{
-            for e in walkdir::WalkDir::new(&i.path).follow_links(false).into_iter().filter_entry(|e|!e.path().canonicalize().map(|p|p.starts_with(&canonical)).unwrap_or(false)){
-                match e{Ok(e) if e.file_type().is_file()=>import_file(&tx,&library,e.path(),&mut report),Err(e)=>report.error(&i.path,e),_=>{}}
-            }
+const MAX_ACTIVE_IMPORTS: usize = 8;
+const MAX_IMPORT_HISTORY: usize = 32;
+#[derive(Clone,Serialize)]
+struct ImportJob {
+    id: String, path: PathBuf, status: &'static str, processed_files: u64,
+    current_file: Option<PathBuf>, cancel_requested: bool, error: Option<String>,
+    #[serde(flatten)] report: Report,
+}
+impl ImportJob {
+    fn active(&self)->bool { matches!(self.status,"queued"|"running") }
+}
+#[derive(Default)]
+struct Imports {
+    jobs: Mutex<VecDeque<ImportJob>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    wake: tokio::sync::Notify,
+    stop: AtomicBool,
+    sequence: AtomicU64,
+}
+impl Imports {
+    fn jobs(&self)->Result<std::sync::MutexGuard<'_,VecDeque<ImportJob>>> {
+        self.jobs.lock().map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Import state unavailable".into()))
+    }
+    fn change(&self,id:&str,change:impl FnOnce(&mut ImportJob))->Result<ImportJob> {
+        let mut jobs=self.jobs()?;
+        let job=jobs.iter_mut().find(|j|j.id==id).ok_or_else(||ApiError(StatusCode::NOT_FOUND,"Import job not found".into()))?;
+        change(job); Ok(job.clone())
+    }
+    fn cancelled(&self,id:Option<&str>)->bool {
+        self.stop.load(Ordering::Acquire) || id.is_some_and(|id|self.jobs().map(|jobs|jobs.iter().find(|j|j.id==id).map_or(true,|j|j.cancel_requested)).unwrap_or(true))
+    }
+}
+fn validate_source(path:&FsPath)->Result<()> {
+    if !path.is_absolute() || !path.exists() || !(path.is_dir() || path.is_file()) { return Err(invalid("Source must be an existing absolute path")); }
+    if path.is_file() && !matches!(books::extension(path).as_str(),"fb2"|"epub"|"zip") { return Err(invalid("Unsupported source format")); }
+    Ok(())
+}
+fn run_import(cfg:&Config,c:&Connection,path:&FsPath,imports:&Imports,id:Option<&str>)->Result<Report> {
+    validate_source(path)?;
+    let library=root(cfg,c)?;
+    let canonical=library.canonicalize().context("Cannot access library folder")?;
+    if path.canonicalize()?.starts_with(&canonical){return Err(invalid("Source cannot be inside library"));}
+    let mut report=Report::default();
+    let mut processed=0;
+    let mut process=|p:&FsPath,report:&mut Report|->Result<()> {
+        if !matches!(books::extension(p).as_str(),"fb2"|"epub"|"zip") {return Ok(());}
+        if let Some(id)=id { imports.change(id,|j|j.current_file=Some(p.to_owned()))?; }
+        import_file(c,&library,p,report,imports,id);
+        processed+=1;
+        if let Some(id)=id { imports.change(id,|j|{j.processed_files=processed;j.report=report.clone();})?; }
+        Ok(())
+    };
+    if path.is_file(){if !imports.cancelled(id){process(path,&mut report)?;}}
+    else{
+        for entry in walkdir::WalkDir::new(path).follow_links(false).into_iter().filter_entry(|e|!e.path().canonicalize().map(|p|p.starts_with(&canonical)).unwrap_or(false)){
+            if imports.cancelled(id){break;}
+            match entry{Ok(e) if e.file_type().is_file()=>process(e.path(),&mut report)?,Err(e)=>report.error(path,e),_=>{}}
         }
-        tx.commit()?;Ok(Json(report))
-    }).await
+    }
+    Ok(report)
+}
+async fn import(State(app):State<App>,Json(i):Json<Import>)->Result<Json<Report>>{
+    if !i.path.is_absolute(){return Err(invalid("Source must be an absolute path"));}
+    let imports=app.1.clone();
+    let guard=imports.gate.clone().lock_owned().await;
+    task(app,move|cfg,c|{let _guard=guard; Ok(Json(run_import(cfg,&c,&i.path,&imports,None)?))}).await
+}
+async fn list_imports(State(app):State<App>)->Result<Json<Vec<ImportJob>>> {
+    let jobs=app.1.jobs()?.iter().rev().cloned().collect();Ok(Json(jobs))
+}
+async fn get_import(State(app):State<App>,Path(id):Path<String>)->Result<Json<ImportJob>> {
+    Ok(Json(app.1.change(&id,|_|{})?))
+}
+async fn cancel_import(State(app):State<App>,Path(id):Path<String>)->Result<Json<ImportJob>> {
+    Ok(Json(app.1.change(&id,|j|{if j.active(){j.cancel_requested=true;if j.status=="queued"{j.status="cancelled";}}})?))
+}
+async fn start_import(State(app):State<App>,Json(i):Json<Import>)->Result<(StatusCode,Json<ImportJob>)> {
+    if !i.path.is_absolute(){return Err(invalid("Source must be an absolute path"));}
+    let imports=&app.1;
+    let mut jobs=imports.jobs()?;
+    if imports.stop.load(Ordering::Acquire) || jobs.iter().filter(|j|j.active()).count()>=MAX_ACTIVE_IMPORTS {
+        return Err(ApiError(StatusCode::CONFLICT,"Import queue is full or stopping".into()));
+    }
+    while jobs.len()>=MAX_IMPORT_HISTORY { if let Some(pos)=jobs.iter().position(|j|!j.active()){jobs.remove(pos);}else{break;} }
+    let id=format!("{}-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),imports.sequence.fetch_add(1,Ordering::Relaxed));
+    let job=ImportJob{id,path:i.path,status:"queued",processed_files:0,current_file:None,cancel_requested:false,error:None,report:Report::default()};
+    jobs.push_back(job.clone());drop(jobs);imports.wake.notify_one();
+    Ok((StatusCode::ACCEPTED,Json(job)))
+}
+async fn import_worker(app:App) {
+    let imports=app.1.clone();
+    loop {
+        if imports.stop.load(Ordering::Acquire){break;}
+        let next=match imports.jobs(){Ok(jobs)=>jobs.iter().find(|j|j.status=="queued").cloned(),Err(_)=>break};
+        let Some(job)=next else {imports.wake.notified().await;continue;};
+        let guard=imports.gate.clone().lock_owned().await;
+        if imports.stop.load(Ordering::Acquire){break;}
+        let Ok(job)=imports.change(&job.id,|j|{if j.status=="queued"{j.status="running";}}) else {continue;};
+        if job.status!="running"{continue;}
+        let worker_imports=imports.clone();let id=job.id.clone();
+        let result=task(app.clone(),move|cfg,c|{let _guard=guard;run_import(cfg,&c,&job.path,&worker_imports,Some(&job.id))}).await;
+        let cancelled=imports.cancelled(Some(&id));
+        let _=imports.change(&id,|j|{j.current_file=None;match result{Ok(report)=>{j.report=report;j.status=if cancelled||j.cancel_requested{"cancelled"}else{"completed"};},Err(e)=>{j.status="failed";j.error=Some(e.1);}}});
+    }
 }
 async fn get_cover(State(app):State<App>,Path(id):Path<String>)->Result<Response>{
     task(app,move|_,c|{
@@ -186,22 +299,47 @@ async fn get_cover(State(app):State<App>,Path(id):Path<String>)->Result<Response
     }).await
 }
 const PAGE_SIZE:usize=1400;
-fn split_pages(text:&str)->Vec<String>{
-    let mut pages=vec![String::new()];
+fn split_pages(text:&str)->Vec<&str>{
+    let mut pages=Vec::new(); let mut start=0;let mut end=0;
     for word in text.split_inclusive(char::is_whitespace){
-        if pages.last().is_some_and(|p|p.len()+word.len()>PAGE_SIZE&&!p.is_empty()){pages.push(String::new());}
-        if let Some(p)=pages.last_mut(){p.push_str(word);}
+        if end>start && end-start+word.len()>PAGE_SIZE{pages.push(&text[start..end]);start=end;}
+        end+=word.len();
     }
+    pages.push(&text[start..end]);
     pages
+}
+async fn chapters(State(app):State<App>,Path(id):Path<String>)->Result<Json<Value>> {
+    task(app,move|_,c|{
+        let text:String=c.query_row("SELECT text FROM books WHERE id=?1",[&id],|r|r.get(0)).optional()?.ok_or_else(missing)?;
+        let raw:Option<String>=c.query_row("SELECT chapters FROM book_chapters WHERE book_id=?1",[&id],|r|r.get(0)).optional()?;
+        let indexed=raw.is_some();
+        let mut entries:Vec<books::Chapter>=match raw{Some(s)=>serde_json::from_str(&s)?,None=>Vec::new()};
+        if entries.first().map_or(true,|ch|ch.offset>0){entries.insert(0,books::Chapter{title:"Начало книги".into(),offset:0});}
+        let pages=split_pages(&text);let mut offsets=Vec::with_capacity(pages.len());let mut offset=0;
+        for p in &pages{offsets.push(offset);offset+=p.len();}
+        let items:Vec<Value>=entries.iter().map(|ch|{let page=offsets.partition_point(|offset|*offset<=ch.offset).saturating_sub(1);let offset=text.get(offsets[page]..ch.offset).map(|s|s.encode_utf16().count()).unwrap_or(0);json!({"title":ch.title,"page":page,"offset":offset})}).collect();
+        Ok(Json(json!({"indexed":indexed,"items":items})))
+    }).await
 }
 #[derive(Deserialize)] struct PageQuery{index:Option<u64>}
 async fn page(State(app):State<App>,Path(id):Path<String>,Query(q):Query<PageQuery>)->Result<Json<Value>>{
     task(app,move|_,c|{
-        let text:String=c.query_row("SELECT text FROM books WHERE id=?1",[id],|r|r.get(0)).optional()?.ok_or_else(missing)?;
+        let text:String=c.query_row("SELECT text FROM books WHERE id=?1",[&id],|r|r.get(0)).optional()?.ok_or_else(missing)?;
         let pages=split_pages(&text);
-        let index=q.index.unwrap_or(0) as usize;
+        let index=usize::try_from(q.index.unwrap_or(0)).map_err(|_|invalid("Page out of range"))?;
         let p=pages.get(index).ok_or_else(||invalid("Page out of range"))?;
-        Ok(Json(json!({"index":index,"total":pages.len(),"text":p})))
+        let start:usize=pages[..index].iter().map(|p|p.len()).sum();let end=start+p.len();
+        let mut stmt=c.prepare("SELECT image_index,byte_offset,alt FROM book_illustrations WHERE book_id=?1 AND byte_offset>=?2 AND (byte_offset<?3 OR (?4 AND byte_offset=?3)) ORDER BY byte_offset,image_index")?;
+        let images=stmt.query_map(params![id,start as u64,end as u64,index+1==pages.len()],|row|Ok((row.get::<_,u64>(0)?,row.get::<_,u64>(1)?,row.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let illustrations:Vec<Value>=images.into_iter().filter_map(|(id,offset,alt)|p.get(..(offset as usize).checked_sub(start)?).map(|s|json!({"id":id,"offset":s.encode_utf16().count(),"alt":alt}))).collect();
+        Ok(Json(json!({"index":index,"total":pages.len(),"text":p,"illustrations":illustrations})))
+    }).await
+}
+async fn illustration(State(app):State<App>,Path((id,index)):Path<(String,u64)>)->Result<Response>{
+    task(app,move|_,c|{
+        let data:Option<(String,Vec<u8>)>=c.query_row("SELECT mime,data FROM book_illustrations WHERE book_id=?1 AND image_index=?2",params![id,index],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let (mime,bytes)=data.ok_or_else(||ApiError(StatusCode::NOT_FOUND,"Illustration not found".into()))?;
+        Ok(([(header::CONTENT_TYPE,mime)],Body::from(bytes)).into_response())
     }).await
 }
 #[derive(Serialize,Deserialize)] struct Progress{page:u64,revision:u64}
@@ -225,4 +363,26 @@ async fn save_progress(State(app):State<App>,Path(id):Path<String>,Json(p):Json<
         tx.execute("INSERT INTO progress(book_id,page,revision) VALUES(?1,?2,?3) ON CONFLICT(book_id) DO UPDATE SET page=excluded.page,revision=excluded.revision,updated_at=CURRENT_TIMESTAMP",params![id,p.page,next])?;
         tx.commit()?;Ok(Json(Progress{page:p.page,revision:next}))
     }).await
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn queue_cancellation_and_status() -> Result<()> {
+        let imports=Imports::default();
+        let job=ImportJob{id:"test".into(),path:PathBuf::from("test.fb2"),status:"queued",processed_files:0,current_file:None,cancel_requested:false,error:None,report:Report::default()};
+        imports.jobs()?.push_back(job);
+        assert!(!imports.cancelled(Some("test")));
+        let job=imports.change("test",|j|{j.cancel_requested=true;j.status="cancelled";})?;
+        assert!(!job.active());assert!(imports.cancelled(Some("test")));assert!(imports.cancelled(Some("unknown")));
+        imports.stop.store(true,Ordering::Release);assert!(imports.cancelled(None));Ok(())
+    }
+    #[test]
+    fn page_boundaries_match_legacy() {
+        let text="Привет мир! Hello world.\n\n".repeat(250);
+        let mut legacy=vec![String::new()];
+        for word in text.split_inclusive(char::is_whitespace){if legacy.last().is_some_and(|p|p.len()+word.len()>PAGE_SIZE&&!p.is_empty()){legacy.push(String::new());}if let Some(p)=legacy.last_mut(){p.push_str(word);}}
+        assert_eq!(split_pages(&text),legacy.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(split_pages(""),vec![""]);
+    }
 }

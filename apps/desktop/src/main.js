@@ -6,17 +6,18 @@ const api=(path,method='GET',body)=>invoke('api',{path:'/api/v1'+path,method,bod
 const app=document.querySelector('#app');
 const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
 const button=(label,fn,cls='')=>{let b=el('button',cls,label); b.type='button';b.onclick=fn;return b;};
-const prefs=JSON.parse(localStorage.getItem('readerPrefs')||'{}');
+let prefs={};try{const value=JSON.parse(localStorage.getItem('readerPrefs')||'{}');if(value&&typeof value==='object'&&!Array.isArray(value))prefs=value;}catch{}
 const state={books:[],query:'',offset:0,book:null,reader:null,busy:false};
 document.documentElement.dataset.theme=prefs.theme||'system';
 const savePrefs=()=>{localStorage.setItem('readerPrefs',JSON.stringify(prefs));document.documentElement.dataset.theme=prefs.theme||'system';};
 app.innerHTML='<aside class="sidebar"><div class="brand"><span class="brand-icon">▤</span><span>Моя библиотека</span></div><nav id="nav"></nav><div class="service" id="service">Проверка сервиса…</div></aside><main><header><div><h1 id="title">Мои книги</h1></div><div id="actions"></div></header><div id="notice" role="status"></div><section id="content"></section></main>';
 const $=id=>document.getElementById(id);
 const nav=$('nav'), content=$('content'), actions=$('actions');
-nav.append(button('▤  Книги',()=>library(),'nav-btn'),button('⚙  Настройки',()=>settings(),'nav-btn'));
+nav.append(button('▤  Книги',()=>library(),'nav-btn'),button('＋  Импорт',()=>importBooks(),'nav-btn'),button('⚙  Настройки',()=>settings(),'nav-btn'));
 function notice(text,error=false){$('notice').textContent=text;$('notice').className=error?'error':'';}
 function fail(e){notice(e?.error||e?.message||String(e),true);}
-function view(title){$('title').textContent=title;actions.replaceChildren();content.replaceChildren();notice('');}
+let viewId=0, importTimer;
+function view(title){viewId++;clearTimeout(importTimer);$('title').textContent=title;actions.replaceChildren();content.replaceChildren();notice('');return viewId;}
 async function health(){try{const x=await api('/health');$('service').textContent='● Сервис '+x.version;$('service').className='service online';}catch(e){$('service').textContent='○ Сервис недоступен';$('service').className='service';fail(e);}}
 function cover(book,target){target.classList.add('cover');if(book.has_cover){api('/books/'+book.id+'/cover').then(src=>{const img=el('img');img.src=src;img.alt='Обложка';target.replaceChildren(img);}).catch(()=>{});}
  target.append(el('span','cover-title',book.metadata.title),el('small','',book.metadata.author||'Автор неизвестен'));}
@@ -44,10 +45,31 @@ async function library(reset=true){
  await load(true);
 }
 async function choose(directory){return open({directory,multiple:false,filters:directory?undefined:[{name:'Книги и архивы',extensions:['fb2','epub','zip']}]});}
-async function importBooks(){view('Импорт книг');actions.append(button('← Библиотека',()=>library(),'secondary'));
+async function importBooks(){const activeView=view('Импорт книг');actions.append(button('← Библиотека',()=>library(),'secondary'));
  const form=el('div','panel');form.append(el('h2','','Источник книг'),el('p','muted','Выберите папку или файл. Оригиналы останутся на месте.'));
  const path=el('input');path.placeholder='C:\\Книги';const row=el('div','row');row.append(path,button('Папка',async()=>{try{path.value=await choose(true)||path.value;}catch(e){fail(e);}}),button('Файл',async()=>{try{path.value=await choose(false)||path.value;}catch(e){fail(e);}}));
- const start=button('Начать импорт',async()=>{if(!path.value.trim())return;start.disabled=true;notice('Импорт выполняется…');try{let r=await api('/import','POST',{path:path.value});notice('Добавлено: '+r.imported+' · Дубликаты: '+r.duplicates+' · Ошибки: '+r.failed);if(r.errors.length){const pre=el('pre','',r.errors.join('\n'));form.append(pre);}}catch(e){fail(e);}finally{start.disabled=false;}},'primary');form.append(row,start);content.append(form);
+ const start=button('Добавить в очередь',async()=>{if(!path.value.trim()){notice('Укажите путь к файлу или папке.',true);return;}start.disabled=true;try{await api('/imports','POST',{path:path.value.trim()});if(viewId===activeView){notice('Задание добавлено. Можно вернуться к книгам — импорт продолжится.');path.value='';await refresh();}}catch(e){if(viewId===activeView)fail(e);}finally{start.disabled=false;}},'primary');
+ form.append(row,start);content.append(form);
+ const history=el('section','panel');history.append(el('h2','','Задания импорта'));const jobs=el('div','import-jobs');history.append(jobs);content.append(history);
+ const statuses={queued:'В очереди',running:'Выполняется',completed:'Завершено',failed:'Ошибка',cancelled:'Отменено'};
+ let refreshing=false;
+ const opened=new Set();
+ async function refresh(){
+  clearTimeout(importTimer);if(viewId!==activeView||refreshing)return;refreshing=true;
+  try{const list=await api('/imports');if(viewId!==activeView)return;
+   jobs.replaceChildren();if(!list.length)jobs.append(el('p','muted','Заданий пока нет.'));
+   for(const job of list){const item=el('article','import-job'),top=el('div','import-job-header');const busy=['queued','running'].includes(job.status);
+    top.append(el('strong','import-path',job.path),el('span','job-status '+(job.status==='failed'?'error':''),job.cancel_requested&&job.status==='running'?'Отмена…':statuses[job.status]||job.status));
+    item.append(top);if(job.status==='running'){const progress=el('progress','job-progress');progress.removeAttribute('value');progress.setAttribute('aria-label','Импорт выполняется');item.append(progress);}
+    item.append(el('p','muted',`Файлов: ${job.processed_files} · Добавлено: ${job.imported} · Дубликаты: ${job.duplicates} · Ошибки: ${job.failed}`));
+    if(job.current_file)item.append(el('p','muted import-path',job.current_file));if(job.error)item.append(el('p','error',job.error));
+    if(job.errors?.length){const details=el('details');details.open=opened.has(job.id);details.ontoggle=()=>{if(details.open)opened.add(job.id);else opened.delete(job.id);};details.append(el('summary','','Подробности ошибок'),el('pre','',job.errors.join('\n')));item.append(details);}
+    if(busy){const cancel=button('Отменить',async()=>{cancel.disabled=true;try{await api('/imports/'+job.id+'/cancel','POST');await refresh();}catch(e){if(viewId===activeView)fail(e);cancel.disabled=false;}},'secondary');cancel.disabled=job.cancel_requested;item.append(cancel);}
+    jobs.append(item);
+   }
+  }catch(e){if(viewId===activeView)fail(e);}finally{refreshing=false;if(viewId===activeView)importTimer=setTimeout(refresh,1200);}
+ }
+ await refresh();
 }
 async function detail(book){view('О книге');actions.append(button('← Библиотека',()=>library(),'secondary'),button('Читать',()=>reader(book),'primary'));
  const panel=el('div','details panel'), thumb=el('div');cover(book,thumb);
@@ -64,6 +86,7 @@ function appearance(panel,refresh){
  panel.append(select('Размер текста',[['1','Обычный'],['1.2','Крупный'],['1.4','Очень крупный'],['0.9','Мелкий']],prefs.size||'1',v=>{prefs.size=v;savePrefs();refresh?.();}));
  panel.append(select('Отступы',[['compact','Компактные'],['normal','Обычные'],['wide','Широкие']],prefs.margin||'normal',v=>{prefs.margin=v;savePrefs();refresh?.();}));
  panel.append(select('Выравнивание',[['left','По левому краю'],['justify','По ширине']],prefs.align||'justify',v=>{prefs.align=v;savePrefs();refresh?.();}));
+ panel.append(select('Межстрочный интервал',[['compact','Компактный'],['normal','Обычный'],['wide','Свободный']],prefs.spacing||'normal',v=>{prefs.spacing=v;savePrefs();refresh?.();}));
 }
 async function settings(){view('Настройки');const panel=el('div','panel');panel.append(el('h2','','Хранилище'));content.append(panel);
  try{const s=await api('/settings');const input=el('input');input.value=s.library;const row=el('div','row');row.append(input,button('Выбрать',async()=>{try{input.value=await choose(true)||input.value;}catch(e){fail(e);}}));panel.append(el('label','field','Папка библиотеки'),row,button('Сохранить путь',async()=>{try{await api('/settings','PUT',{library:input.value});notice('Путь сохранён');}catch(e){fail(e);}},'primary'),el('p','muted','API: '+s.listen+' · Локальный доступ'));}
@@ -71,24 +94,44 @@ async function settings(){view('Настройки');const panel=el('div','panel
  const theme=el('div','panel');theme.append(el('h2','','Оформление читалки'));appearance(theme);content.append(theme);
  const future=el('div','panel');future.append(el('h2','','Интеллектуальные функции'),el('p','muted','Локальный ИИ и онлайн-поиск обложек пока не подключены.'));content.append(future);
 }
-async function reader(book){view(book.metadata.title);actions.append(button('← Библиотека',()=>library(),'secondary'));
+async function reader(book){const activeView=view(book.metadata.title);actions.append(button('← Библиотека',()=>library(),'secondary'));
  const controls=el('details','reader-settings');controls.append(el('summary','','Внешний вид'));
  const bookView=el('div','reader-book'),text=el('div','reader-page'),footer=el('div','reader-bottom');bookView.append(text);
- const refresh=()=>{bookView.dataset.font=prefs.font||'serif';bookView.dataset.size=prefs.size||'1';bookView.dataset.margin=prefs.margin||'normal';bookView.dataset.align=prefs.align||'justify';};refresh();appearance(controls,refresh);
- content.append(controls,bookView,footer);
- let progress, index=0,total=1,busy=false;
+ const refresh=()=>{bookView.dataset.font=prefs.font||'serif';bookView.dataset.size=prefs.size||'1';bookView.dataset.margin=prefs.margin||'normal';bookView.dataset.align=prefs.align||'justify';bookView.dataset.spacing=prefs.spacing||'normal';};refresh();appearance(controls,refresh);
+ const toc=el('select','chapter-select');toc.setAttribute('aria-label','Оглавление');toc.disabled=true;
+ const tocLabel=el('label','field chapter-field','Оглавление');tocLabel.append(toc);
+ const progressBar=el('progress','reading-progress');progressBar.max=1;progressBar.value=0;progressBar.setAttribute('aria-label','Прогресс чтения');
+ content.append(controls,tocLabel,bookView,progressBar,footer);
+ let progress, index=0,total=1,busy=false,chapterItems=[];
  const prev=button('← Назад',()=>turn(-1),'secondary'), next=button('Вперёд →',()=>turn(1),'primary'), counter=el('span','');
- footer.append(prev,counter,next);
- async function show(i,save){
-  if(busy)return;busy=true;prev.disabled=true;next.disabled=true;
+ const jump=el('input','page-input');jump.type='number';jump.min=1;jump.value=1;jump.setAttribute('aria-label','Номер страницы');const jumpForm=el('form','page-jump');const jumpButton=el('button','secondary','Перейти');jumpButton.type='submit';jumpForm.append(jump,counter,jumpButton);
+ footer.append(prev,jumpForm,next);prev.disabled=true;next.disabled=true;jump.disabled=true;jumpButton.disabled=true;
+ function syncChapter(selected){let current=0;for(let i=0;i<chapterItems.length;i++)if(chapterItems[i].page<index||chapterItems[i].page===index&&chapterItems[i].offset===0)current=i;toc.value=String(selected??current);}
+ function renderPage(data,selected){
+  const source=data.text||'', events=[], images=[];let target;
+  chapterItems.forEach((chapter,i)=>{if(chapter.page===data.index)events.push({offset:chapter.offset??0,chapter:i});});
+  for(const image of data.illustrations||[])events.push({offset:image.offset,image});
+  events.sort((a,b)=>a.offset-b.offset);text.replaceChildren();let pos=0;
+  for(const event of events){const offset=Math.max(pos,Math.min(source.length,event.offset));text.append(document.createTextNode(source.slice(pos,offset)));pos=offset;
+   if(event.image){const figure=el('figure','reader-illustration'),img=el('img');img.alt=event.image.alt||'Иллюстрация';figure.append(img);if(event.image.alt)figure.append(el('figcaption','',event.image.alt));text.append(figure);images.push({img,figure,id:event.image.id});}
+   else{const anchor=el('span','chapter-anchor');text.append(anchor);if(event.chapter===selected)target=anchor;}
+  }
+  text.append(document.createTextNode(source.slice(pos)));if(!source&&!images.length)text.textContent='Текст не извлечён из файла.';
+  void (async()=>{for(const image of images){if(viewId!==activeView||!text.contains(image.figure))return;try{const src=await api('/books/'+book.id+'/illustrations/'+image.id);if(text.contains(image.figure))image.img.src=src;}catch{if(text.contains(image.figure))image.figure.append(el('small','muted','Иллюстрация недоступна.'));}}})();
+  return target;
+ }
+ async function show(i,save,selected){
+  if(busy||(!progress&&save))return;busy=true;prev.disabled=true;next.disabled=true;jump.disabled=true;jumpButton.disabled=true;toc.disabled=true;
   try{const data=await api('/books/'+book.id+'/page?index='+i);
     if(save){progress=await api('/books/'+book.id+'/progress','PUT',{page:i,revision:progress.revision});}
-    index=i;total=data.total;text.textContent=data.text||'Текст не извлечён из файла.';text.scrollTop=0;counter.textContent=(index+1)+' / '+total;
-  }catch(e){fail(e);if(e?.status===409){progress=await api('/books/'+book.id+'/progress');notice('Прогресс обновлён другим клиентом. Откройте книгу заново.',true);}}
-  finally{busy=false;prev.disabled=index===0;next.disabled=index>=total-1;}
+    if(viewId!==activeView)return;index=i;total=data.total;const target=renderPage(data,selected);counter.textContent='/ '+total;jump.max=total;jump.value=index+1;progressBar.value=(index+1)/total;syncChapter(selected);if(save)(target||bookView).scrollIntoView({block:'start'});
+  }catch(e){if(viewId===activeView)fail(e);if(e?.status===409){try{progress=await api('/books/'+book.id+'/progress');if(viewId===activeView)notice('Прогресс изменён другим клиентом. Откройте книгу заново.',true);progress=null;}catch(err){if(viewId===activeView)fail(err);}}}
+  finally{busy=false;prev.disabled=!progress||index===0;next.disabled=!progress||index>=total-1;jump.disabled=!progress;jumpButton.disabled=!progress;toc.disabled=!progress||chapterItems.length<2;}
  }
  const turn=delta=>{const i=index+delta;if(i>=0&&i<total)show(i,true);};
- try{progress=await api('/books/'+book.id+'/progress');await show(progress.page,false);}catch(e){fail(e);}
+ jumpForm.onsubmit=e=>{e.preventDefault();const page=Number(jump.value)-1;if(Number.isInteger(page)&&page>=0&&page<total)show(page,true);};
+ toc.onchange=()=>{const selected=Number(toc.value),chapter=chapterItems[selected];if(chapter)show(chapter.page,true,selected);};
+ try{const [saved,chapters]=await Promise.all([api('/books/'+book.id+'/progress'),api('/books/'+book.id+'/chapters')]);if(viewId!==activeView)return;progress=saved;chapterItems=chapters.items;for(let i=0;i<chapterItems.length;i++){const o=el('option','',chapterItems[i].title);o.value=String(i);toc.append(o);}if(!chapters.indexed)tocLabel.append(el('small','muted','Книга импортирована до появления оглавления.'));await show(progress.page,false);}catch(e){if(viewId===activeView)fail(e);}
  bookView.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')turn(-1);if(e.key==='ArrowRight')turn(1);});bookView.tabIndex=0;
 }
 health();library();

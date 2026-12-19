@@ -22,7 +22,16 @@ pub struct Metadata {
     pub year: String,
 }
 
-pub struct Parsed { pub meta: Metadata, pub text: String, pub cover: Option<(String, Vec<u8>)> }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chapter { pub title: String, pub offset: usize }
+pub struct Illustration { pub offset: usize, pub alt: String, pub mime: String, pub bytes: Vec<u8> }
+pub struct Parsed { pub meta: Metadata, pub text: String, pub cover: Option<(String, Vec<u8>)>, pub chapters: Vec<Chapter>, pub illustrations: Vec<Illustration> }
+const MAX_ILLUSTRATION:usize=4*1024*1024;
+const MAX_ILLUSTRATIONS:usize=24*1024*1024;
+fn push_illustration(images:&mut Vec<Illustration>,offset:usize,alt:&str,bytes:Vec<u8>){
+    if images.len()>=100 || bytes.len()>MAX_ILLUSTRATION || images.iter().map(|i|i.bytes.len()).sum::<usize>()+bytes.len()>MAX_ILLUSTRATIONS{return;}
+    if let Some(mime)=image_type(&bytes){images.push(Illustration{offset,alt:alt.chars().take(200).collect(),mime:mime.into(),bytes});}
+}
 fn tag<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     node.children().find(|n| n.is_element() && n.tag_name().name() == name)
 }
@@ -33,6 +42,22 @@ fn value(node: Node<'_, '_>, name: &str) -> String { tag(node, name).map(all_tex
 fn xml_string(bytes: &[u8]) -> String {
     if let Some((enc, offset)) = encoding_rs::Encoding::for_bom(bytes) {
         return enc.decode(&bytes[offset..]).0.into_owned();
+    }
+    // XML encodings declared in the ASCII-compatible prolog take precedence.
+    if bytes.starts_with(b"<?xml") {
+        if let Some(end) = bytes.windows(2).take(512).position(|w| w == b"?>") {
+            let declaration = String::from_utf8_lossy(&bytes[..end]);
+            if let Some((_, rest)) = declaration.split_once("encoding") {
+                if let Some((_, value)) = rest.split_once('=') {
+                    let value = value.trim_start();
+                    if let Some(quote) = value.chars().next().filter(|c| matches!(*c, '\'' | '"')) {
+                        if let Some((label, _)) = value[1..].split_once(quote) {
+                            if let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes()) { return enc.decode(bytes).0.into_owned(); }
+                        }
+                    }
+                }
+            }
+        }
     }
     if let Ok(s) = std::str::from_utf8(bytes) { return s.to_owned(); }
     encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned()
@@ -48,14 +73,22 @@ fn cover(bytes: Vec<u8>) -> Option<(String, Vec<u8>)> {
     if bytes.len() > 8 * 1024 * 1024 { return None; }
     Some((image_type(&bytes)?.into(), bytes))
 }
-fn paragraphs(root: Node<'_, '_>) -> String {
-    let mut out = String::new();
-    for p in root.descendants().filter(|n| n.is_element() && matches!(n.tag_name().name(), "p" | "subtitle" | "h1" | "h2" | "h3" | "li")) {
-        let text = all_text(p);
+fn is_paragraph(n: Node<'_, '_>) -> bool {
+    n.is_element() && matches!(n.tag_name().name(), "p" | "subtitle" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "v" | "blockquote" | "pre")
+}
+fn paragraphs<'a,'i>(root: Node<'a,'i>, out: &mut String, chapters: &mut Vec<Chapter>, mut image:impl FnMut(Node<'a,'i>,usize)) {
+    for p in root.descendants().filter(|n| is_paragraph(*n) || n.is_element() && matches!(n.tag_name().name(),"img"|"image")) {
+        if matches!(p.tag_name().name(),"img"|"image"){image(p,out.len());continue;}
+        // A list item or quotation can itself contain paragraphs; do not duplicate nested text.
+        if p.descendants().skip(1).any(is_paragraph) { continue; }
+        let raw: String = p.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
+        let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if out.len() + text.len() + 2 > MAX_TEXT { break; }
-        if !text.is_empty() { out.push_str(&text); out.push_str("\n\n"); }
+        if text.is_empty() { continue; }
+        let heading = matches!(p.tag_name().name(), "h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"subtitle") || p.parent().is_some_and(|n|n.is_element()&&n.tag_name().name()=="title");
+        if heading && chapters.len()<2000 { chapters.push(Chapter{title:text.chars().take(180).collect(),offset:out.len()}); }
+        out.push_str(&text); out.push_str("\n\n");
     }
-    out
 }
 fn fb2(bytes: &[u8]) -> Result<Parsed> {
     let xml = xml_string(bytes);
@@ -75,20 +108,34 @@ fn fb2(bytes: &[u8]) -> Result<Parsed> {
     let cover_id = tag(info,"coverpage").and_then(|n| tag(n,"image")).and_then(|n| n.attributes().find(|a| a.name()=="href")).map(|a| a.value().trim_start_matches('#'));
     let image = cover_id.and_then(|id| root.children().find(|n| n.is_element() && n.tag_name().name()=="binary" && n.attribute("id")==Some(id)))
         .and_then(|n| STANDARD.decode(all_text(n).split_whitespace().collect::<String>()).ok()).and_then(cover);
-    let mut text = String::new();
+    let mut text = String::new(); let mut chapters = Vec::new();let mut illustrations=Vec::new();let mut image_attempts=0;
     for body in root.children().filter(|n| n.is_element() && n.tag_name().name()=="body") {
-        let part = paragraphs(body); if text.len()+part.len() > MAX_TEXT { break; } text.push_str(&part);
+        paragraphs(body,&mut text,&mut chapters,|node,offset|{
+            if image_attempts>=100{return;}image_attempts+=1;
+            let Some(id)=node.attributes().find(|a|a.name()=="href").map(|a|a.value().trim_start_matches('#')) else{return;};
+            if let Some(binary)=root.children().find(|n|n.is_element()&&n.tag_name().name()=="binary"&&n.attribute("id")==Some(id)){
+                let limit=MAX_ILLUSTRATION.div_ceil(3)*4;
+                let encoded:String=binary.descendants().filter(|n|n.is_text()).filter_map(|n|n.text()).flat_map(str::chars).filter(|c|!c.is_whitespace()).take(limit+1).collect();
+                if encoded.len()<=limit {if let Ok(bytes)=STANDARD.decode(encoded){push_illustration(&mut illustrations,offset,node.attribute("alt").unwrap_or(""),bytes);}}
+            }
+        });
     }
-    Ok(Parsed { meta, text, cover: image })
+    Ok(Parsed { meta, text, cover: image, chapters, illustrations })
 }
 fn read_zip(zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Vec<u8>> {
+    read_zip_limit(zip,name,MAX_BOOK)
+}
+fn read_zip_limit(zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str, limit:u64) -> Result<Vec<u8>> {
     let mut entry = zip.by_name(name)?;
-    ensure!(entry.size() <= MAX_BOOK, "EPUB entry too large");
-    let mut buffer = Vec::new(); entry.by_ref().take(MAX_BOOK+1).read_to_end(&mut buffer)?;
-    ensure!(buffer.len() as u64 <= MAX_BOOK, "EPUB entry too large"); Ok(buffer)
+    ensure!(entry.size() <= limit, "EPUB entry too large");
+    let mut buffer = Vec::new(); entry.by_ref().take(limit+1).read_to_end(&mut buffer)?;
+    ensure!(buffer.len() as u64 <= limit, "EPUB entry too large"); Ok(buffer)
 }
 fn resolve(opf: &str, href: &str) -> Option<String> {
-    let href = href.split('#').next()?;
+    let href = href.split('#').next()?.split('?').next()?;
+    let mut decoded=Vec::with_capacity(href.len());let mut bytes=href.as_bytes().iter().copied();
+    while let Some(b)=bytes.next(){if b==b'%' {let high=char::from(bytes.next()?).to_digit(16)?;let low=char::from(bytes.next()?).to_digit(16)?;decoded.push((high*16+low) as u8);}else{decoded.push(b);}}
+    let href=std::str::from_utf8(&decoded).ok()?;
     if href.contains(':') || href.starts_with('/') || href.contains('\\') { return None; }
     let mut parts: Vec<&str> = opf.split('/').collect();
     parts.pop();
@@ -96,6 +143,20 @@ fn resolve(opf: &str, href: &str) -> Option<String> {
         match part { "" | "." => {}, ".." => { parts.pop()?; }, p => parts.push(p) }
     }
     Some(parts.join("/"))
+}
+fn xhtml_string(bytes:&[u8])->String {
+    let mut chapter=xml_string(bytes);
+    // EPUB XHTML often has a simple DOCTYPE. Never enable DTD or external entity resolution.
+    if let Some(start)=chapter.find("<!DOCTYPE") {
+        if let Some(end)=chapter[start..].find('>') {
+            let end=start+end;
+            if !chapter[start..end].contains('['){chapter.replace_range(start..=end,"");}
+        }
+    }
+    for (name,value) in [("&nbsp;","&#160;"),("&mdash;","&#8212;"),("&ndash;","&#8211;"),("&hellip;","&#8230;"),("&laquo;","&#171;"),("&raquo;","&#187;")] {
+        if chapter.contains(name){chapter=chapter.replace(name,value);}
+    }
+    chapter
 }
 fn epub(bytes: &[u8]) -> Result<Parsed> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
@@ -118,20 +179,28 @@ fn epub(bytes: &[u8]) -> Result<Parsed> {
     let image = manifest.children().find(|n| n.is_element() && (n.attribute("properties").is_some_and(|v| v.split_whitespace().any(|p| p=="cover-image")) || (cover_id.is_some() && n.attribute("id")==cover_id)))
         .and_then(|n| n.attribute("href")).and_then(|h| resolve(opf,h)).and_then(|p| read_zip(&mut zip,&p).ok()).and_then(cover);
     let spine = tag(root,"spine").context("Missing spine")?;
-    let mut text = String::new();
+    let mut text = String::new(); let mut chapters = Vec::new();let mut illustrations=Vec::new();let mut image_attempts=0;
     let mut expanded = 0usize;
     for item in spine.children().filter(|n| n.is_element() && n.attribute("idref").is_some()).take(2000) {
         let id = item.attribute("idref");
         if let Some(path) = manifest.children().find(|n| n.is_element() && n.attribute("id")==id).and_then(|n| n.attribute("href")).and_then(|h| resolve(opf,h)) {
             let data = read_zip(&mut zip,&path)?;
             expanded += data.len(); if expanded > MAX_ARCHIVE as usize { break; }
-            let chapter = xml_string(&data);
-            if let Ok(doc) = Document::parse(&chapter) {
-                let part = paragraphs(doc.root_element()); if text.len()+part.len() > MAX_TEXT { break; } text.push_str(&part);
-            }
+            let chapter = xhtml_string(&data);
+            let doc = Document::parse(&chapter).with_context(||format!("Invalid EPUB chapter: {path}"))?;
+            let body = doc.descendants().find(|n|n.is_element() && n.tag_name().name()=="body").unwrap_or_else(||doc.root_element());
+            let start=text.len(); let before=chapters.len();
+            paragraphs(body,&mut text,&mut chapters,|node,offset|{
+                if image_attempts>=100{return;}image_attempts+=1;
+                if let Some(image_path)=node.attribute("src").and_then(|src|resolve(&path,src)){
+                    if let Ok(bytes)=read_zip_limit(&mut zip,&image_path,MAX_ILLUSTRATION as u64){push_illustration(&mut illustrations,offset,node.attribute("alt").unwrap_or(""),bytes);}
+                }
+            });
+            if text.len()>start && chapters.len()==before && chapters.len()<2000 { chapters.push(Chapter{title:format!("Раздел {}",before+1),offset:start}); }
         }
     }
-    Ok(Parsed { meta, text, cover: image })
+    ensure!(!text.trim().is_empty()||!illustrations.is_empty(), "EPUB has no readable content");
+    Ok(Parsed { meta, text, cover: image, chapters, illustrations })
 }
 pub fn parse(ext: &str, bytes: &[u8]) -> Result<Parsed> {
     ensure!(bytes.len() as u64 <= MAX_BOOK, "Book exceeds size limit");
@@ -142,12 +211,14 @@ pub fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new(); std::fs::File::open(path)?.take(limit+1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "File too large"); Ok(data)
 }
-pub fn archive_files(path: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
-    let data = read_bounded(path,MAX_ARCHIVE)?;
-    let mut zip = ZipArchive::new(Cursor::new(data.as_slice()))?;
+pub fn archive_files(path: &Path, mut should_continue:impl FnMut()->bool, mut visit:impl FnMut(&Path,&[u8])) -> Result<()> {
+    let data = std::fs::File::open(path)?;
+    ensure!(data.metadata()?.len() <= MAX_ARCHIVE,"ZIP file too large");
+    let mut zip = ZipArchive::new(data)?;
     ensure!(zip.len() <= 10000,"Too many ZIP entries");
-    let mut result = Vec::new(); let mut total = 0u64;
+    let mut total = 0u64;
     for i in 0..zip.len() {
+        if !should_continue(){break;}
         let mut file = zip.by_index(i)?;
         let Some(name) = file.enclosed_name() else { continue; };
         if !file.is_file() || !matches!(extension(&name).as_str(),"fb2"|"epub") { continue; }
@@ -155,9 +226,9 @@ pub fn archive_files(path: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let mut bytes = Vec::new(); file.by_ref().take(MAX_BOOK+1).read_to_end(&mut bytes)?;
         total += bytes.len() as u64;
         ensure!(bytes.len() as u64 <= MAX_BOOK && total <= MAX_ARCHIVE,"ZIP extraction limit");
-        result.push((name,bytes));
+        visit(&name,&bytes);
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -167,4 +238,10 @@ mod tests {
         let p = parse("fb2", br#"<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0"><description><title-info><author><first-name>Jane</first-name><last-name>Doe</last-name></author><book-title>Test</book-title><genre>sf</genre></title-info></description><body><section><p>Hello world</p></section></body></FictionBook>"#)?;
         assert_eq!(p.meta.title,"Test"); assert_eq!(p.meta.author,"Jane Doe"); assert!(p.text.contains("Hello world")); Ok(())
     }
+    #[test] fn chapters_and_images() -> Result<()> {
+        let p=parse("fb2",br##"<FictionBook xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>Test</book-title></title-info></description><body><section><title><p>Chapter one</p></title><p>Hello <emphasis>world</emphasis>!</p><image l:href="#pic"/><title><p>Chapter two</p></title><p>Next</p></section></body><binary id="pic">iVBORw0KGgo=</binary></FictionBook>"##)?;
+        assert_eq!(p.chapters.len(),2);assert_eq!(p.chapters[0].offset,0);assert!(p.text.contains("Hello world!"));assert!(p.text[p.chapters[1].offset..].starts_with("Chapter two"));assert_eq!(p.illustrations.len(),1);assert_eq!(p.illustrations[0].mime,"image/png"); Ok(())
+    }
+    #[test] fn encoded_paths() {assert_eq!(resolve("OPS/content.opf","text/Chapter%201.xhtml").as_deref(),Some("OPS/text/Chapter 1.xhtml"));assert!(resolve("content.opf","../outside.xhtml").is_none());assert!(resolve("OPS/content.opf","https%3A%2F%2Fexample.org/a").is_none());}
+    #[test] fn simple_xhtml_doctype() -> Result<()> {let text=xhtml_string(b"<!DOCTYPE html><html><body><p>Hello&nbsp;world</p></body></html>");let doc=Document::parse(&text)?;assert!(doc.descendants().any(|n|n.is_text()&&n.text()==Some("Hello\u{a0}world")));Ok(())}
 }
