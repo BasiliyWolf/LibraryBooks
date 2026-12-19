@@ -1,0 +1,109 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      RUST_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          if (Test-Path package-lock.json) { npm ci --no-audit --no-fund }
+          else { npm install --no-audit --no-fund }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify version and frontend syntax
+        shell: pwsh
+        run: |
+          $package = Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json
+          $tauri = Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargo = Get-Content Cargo.toml -Raw
+          $version = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (!$version -or $package.version -ne $version -or $tauri.version -ne $version) {
+            throw 'Version mismatch between Cargo.toml, package.json and tauri.conf.json'
+          }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          node --check apps/desktop/src/main.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Rust service
+        shell: pwsh
+        run: cargo test --package library-service --target $env:RUST_TARGET
+
+      - name: Build Windows service
+        shell: pwsh
+        run: cargo build --release --package library-service --target $env:RUST_TARGET
+
+      - name: Smoke test local API
+        shell: pwsh
+        run: ./scripts/Test-Service.ps1 -ExePath "target/$env:RUST_TARGET/release/library-service.exe"
+
+      - name: Build desktop application and installers
+        working-directory: apps/desktop
+        shell: pwsh
+        run: npm run tauri -- build --target $env:RUST_TARGET --bundles nsis,msi
+
+      - name: Stage distribution
+        shell: pwsh
+        run: |
+          $release = "target/$env:RUST_TARGET/release"
+          $out = 'artifacts/windows-x64'
+          New-Item -ItemType Directory -Force "$out/service", "$out/desktop", "$out/scripts" | Out-Null
+          Copy-Item -LiteralPath "$release/library-service.exe" -Destination "$out/service/"
+          Copy-Item -LiteralPath "$release/library-desktop.exe" -Destination "$out/desktop/"
+          $nsis = @(Get-ChildItem "$release/bundle/nsis" -Filter '*.exe' -File)
+          $msi = @(Get-ChildItem "$release/bundle/msi" -Filter '*.msi' -File)
+          if ($nsis.Count -eq 0 -or $msi.Count -eq 0) { throw 'Expected NSIS and MSI installers were not produced' }
+          $nsis + $msi | Copy-Item -Destination "$out/desktop/"
+          Copy-Item scripts/Install-Service.ps1,scripts/Remove-Service.ps1,scripts/New-Config.ps1 -Destination "$out/scripts/"
+          Copy-Item README.md,API.md,Changelog.md -Destination "$out/"
+          Get-ChildItem $out -Recurse -File | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath((Resolve-Path $out).Path, $_.FullName)
+            "$( (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $relative"
+          } | Set-Content "$out/SHA256SUMS.txt" -Encoding utf8
+
+      - name: Upload Windows x64 distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibraryBooks-v${{ env.APP_VERSION }}-Windows-x64
+          path: artifacts/windows-x64/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload generated dependency lockfiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-lockfiles
+          path: |
+            Cargo.lock
+            apps/desktop/package-lock.json
+          if-no-files-found: warn
+          retention-days: 7

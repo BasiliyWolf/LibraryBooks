@@ -1,0 +1,9 @@
+{
+  "$schema":"https://schema.tauri.app/config/2",
+  "productName":"Личная библиотека книг",
+  "version":"0.1.1",
+  "identifier":"ru.personalbooklibrary.desktop",
+  "build":{"beforeDevCommand":"npm run dev","devUrl":"http://localhost:5173","beforeBuildCommand":"npm run build","frontendDist":"../dist"},
+  "app":{"windows":[{"label":"main","title":"Личная библиотека книг","width":1200,"height":800,"minWidth":360,"minHeight":480}],"security":{"csp":"default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost"}},
+  "bundle":{"active":true,"targets":["nsis","msi"],"icon":["icons/icon.ico"]}
+}
