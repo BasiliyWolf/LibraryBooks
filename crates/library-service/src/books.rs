@@ -2,7 +2,7 @@ use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
-use std::{io::{Cursor, Read}, path::{Path, PathBuf}};
+use std::{io::{Cursor, Read}, path::Path};
 use zip::ZipArchive;
 
 pub const MAX_BOOK: u64 = 32 * 1024 * 1024;

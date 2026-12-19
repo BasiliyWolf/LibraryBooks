@@ -50,6 +50,9 @@ jobs:
           if (!$version -or $package.version -ne $version -or $tauri.version -ne $version) {
             throw 'Version mismatch between Cargo.toml, package.json and tauri.conf.json'
           }
+          if ($tauri.productName -match '[\u0400-\u04FF]' -and $tauri.bundle.windows.wix.language -ne 'ru-RU') {
+            throw 'Cyrillic product name requires ru-RU WiX localization (LGHT0311)'
+          }
           "APP_VERSION=$version" >> $env:GITHUB_ENV
           node --check apps/desktop/src/main.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -100,6 +103,7 @@ jobs:
           $nsis = @(Get-ChildItem "$release/bundle/nsis" -Filter '*.exe' -File)
           $msi = @(Get-ChildItem "$release/bundle/msi" -Filter '*.msi' -File)
           if ($nsis.Count -eq 0 -or $msi.Count -eq 0) { throw 'Expected NSIS and MSI installers were not produced' }
+          if (-not ($msi | Where-Object Name -like '*_ru-RU.msi')) { throw 'Expected Russian-language MSI was not produced' }
           $nsis + $msi | Copy-Item -Destination "$out/desktop/"
           Copy-Item scripts/Install-Service.ps1,scripts/Remove-Service.ps1,scripts/New-Config.ps1 -Destination "$out/scripts/"
           Copy-Item README.md,API.md,Changelog.md -Destination "$out/"
